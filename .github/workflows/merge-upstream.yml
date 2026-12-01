@@ -109,4 +109,4 @@ jobs:
           RUNTIME_COMMIT: ${{ needs.sync.outputs.runtime_commit }}
         run: |
           gh workflow run runtime-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
-            -f upstream_commit="$RUNTIME_COMMIT" -f publish=true
+            -f upstream_commit="$RUNTIME_COMMIT" -f publish=true -f supersede=true
