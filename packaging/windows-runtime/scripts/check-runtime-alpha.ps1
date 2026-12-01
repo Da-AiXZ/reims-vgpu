@@ -27,6 +27,8 @@ param(
     [string]$Zstd,
     [string[]]$AppliedPatches = @(),
     [string]$RequiredCapability = '',
+    [string]$RequiredSuspendCompatID = '',
+    [string]$RequiredPackagingCommit = '',
     [switch]$RequireSlim,
     # Only for checking packages built before the 2026-11-28 rename ("candidate").
     [string]$ExpectChannel = 'alpha',
@@ -86,6 +88,13 @@ try {
     if ($m.channel -ne $ExpectChannel) { throw "manifest channel is $($m.channel), expected $ExpectChannel" }
     if ($m.source_package -ne $names.source) { throw "manifest source_package is $($m.source_package), expected $($names.source)" }
     if ($RequiredCapability -and $RequiredCapability -notin $m.capabilities) { throw "manifest lacks capability $RequiredCapability" }
+    if ($RequiredSuspendCompatID -and ($m.suspend_compat_id -cne $RequiredSuspendCompatID -or
+        $Commit -cnotmatch ('^' + [regex]::Escape($RequiredSuspendCompatID) + '(?:-p[1-9][0-9]*)?$'))) {
+        throw "manifest suspend_compat_id is $($m.suspend_compat_id), expected $RequiredSuspendCompatID for $Commit"
+    }
+    if ($RequiredPackagingCommit -and $m.packaging_commit -cne $RequiredPackagingCommit) {
+        throw "manifest packaging_commit is $($m.packaging_commit), expected $RequiredPackagingCommit"
+    }
     $files = @(Get-ChildItem -LiteralPath $root -Recurse -File)
     if ($m.file_count -ne $files.Count) { throw "manifest file_count is $($m.file_count), actual $($files.Count)" }
     $rawBytes = [int64](($files | Measure-Object Length -Sum).Sum)

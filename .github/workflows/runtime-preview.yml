@@ -22,7 +22,7 @@ on:
         type: boolean
         default: false
       rebuild:
-        description: "Build a new patch revision (runtime-<commit>-pN) even if this upstream commit is already released"
+        description: "Plan a rebuild of an already published runtime using verified compatibility"
         type: boolean
         default: false
 
@@ -66,56 +66,37 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Check released commits inside the build lock, including queued runs.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Select the version inside the build lock, including queued runs.
       - name: Plan Alpha release
         id: plan
-        shell: bash
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUNTIME_COMMIT: ${{ needs.resolve.outputs.commit }}
           REBUILD: ${{ github.event_name == 'push' || inputs.rebuild }}
+          PACKAGING_PUSH: ${{ github.event_name == 'push' }}
         run: |
-          set -euo pipefail
-          commit="$RUNTIME_COMMIT"
-          # Already published (alpha or stable) under any short-hash length or -pN revision?
-          max_rev=0
-          tags=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft -q '.[] | select(.isDraft | not) | .tagName')
-          for tag in $tags; do
-            [[ "$tag" == runtime-* ]] || continue
-            rest="${tag#runtime-}"
-            base="${rest%%-p*}"
-            case "$commit" in
-              "$base"*)
-                rev=1
-                if [ "$rest" != "$base" ]; then
-                  num="${rest#"$base"-p}"
-                  case "$num" in
-                    ''|*[!0-9]*) ;;
-                    *) rev="$num" ;;
-                  esac
-                fi
-                if [ "$rev" -gt "$max_rev" ]; then max_rev="$rev"; fi
-                echo "Upstream $commit is already released as $tag (rev $rev)"
-                ;;
-            esac
-          done
-          skip=false
-          suffix=""
-          if [ "$max_rev" -gt 0 ]; then
-            if [ "$REBUILD" = "true" ]; then
-              suffix="-p$((max_rev + 1))"
-              echo "Rebuild requested: will publish with suffix $suffix"
-            else
-              skip=true
-            fi
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v4
-        if: steps.plan.outputs.skip != 'true'
-        with:
-          persist-credentials: false
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'reims-vgpu'
+          git config --global core.autocrlf false
+          git clone -q --filter=blob:none --no-checkout --single-branch --branch $env:UPSTREAM_BRANCH $env:UPSTREAM_URL $work
+          if ($LASTEXITCODE) { throw 'runtime clone failed' }
+          $plan = & ./packaging/windows-runtime/scripts/plan-runtime-release.ps1 `
+            -RuntimeRepo $work -RuntimeCommit $env:RUNTIME_COMMIT `
+            -PackagingRepo $env:GITHUB_WORKSPACE -PackagingCommit $env:GITHUB_SHA `
+            -Repository $env:GITHUB_REPOSITORY -Rebuild:($env:REBUILD -eq 'true') `
+            -PackagingPush:($env:PACKAGING_PUSH -eq 'true')
+          "skip=$($plan.Skip.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          if ($plan.Skip) { return }
+          "UPSTREAM_DIR=$work" >> $env:GITHUB_ENV
+          "RELEASE_ID=$($plan.ReleaseId)" >> $env:GITHUB_ENV
+          "SUSPEND_COMPAT_ID=$($plan.SuspendCompatID)" >> $env:GITHUB_ENV
+          "SUSPEND_VERIFICATION=$($plan.Evidence)" >> $env:GITHUB_ENV
+          "SUSPEND_PREDECESSOR=$($plan.Predecessor)" >> $env:GITHUB_ENV
 
       - name: Setup MSYS2 CLANG64
         if: steps.plan.outputs.skip != 'true'
@@ -140,13 +121,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $work = Join-Path $env:RUNNER_TEMP 'reims-vgpu'
+          $work = $env:UPSTREAM_DIR
           foreach ($d in 'cargo', 'xdg-data', 'xdg-cache') { New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP $d) | Out-Null }
-          # The runner's git defaults to core.autocrlf=true; LF patches need an LF
-          # checkout (upstream also rewrites CRLF files to LF, install-ctl.sh).
-          git config --global core.autocrlf false
-          git clone -q --single-branch --branch $env:UPSTREAM_BRANCH $env:UPSTREAM_URL $work
-          if ($LASTEXITCODE) { throw 'clone failed' }
           git -C $work checkout -q '${{ needs.resolve.outputs.commit }}'
           if ($LASTEXITCODE) { throw 'checkout failed' }
           git -C $work submodule update --init --depth 1 vendor/qemu
@@ -178,7 +154,6 @@ jobs:
           git -C $m2vRepo checkout -q --detach FETCH_HEAD
           if ($LASTEXITCODE) { throw 'metal2vulkan checkout failed' }
           $short = (git -C $work rev-parse --short=7 HEAD).Trim()
-          $releaseId = "$short${{ steps.plan.outputs.suffix }}"
 
           # Applies what applies, skips what upstream already has, stops on a
           # conflict without touching the patch (AGENTS.md rule 4).
@@ -202,11 +177,9 @@ jobs:
           metal2vulkan-runtime = { path = "$m2vFwd/crates/metal2vulkan-runtime" }
           "@ -replace '(?m)^          ', ''
           [IO.File]::WriteAllText((Join-Path $cargoHome 'config.toml'), ($cargoCfg.Replace("`r`n", "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          "UPSTREAM_DIR=$work" >> $env:GITHUB_ENV
           "REIMS_UTIL_DIR=$utilRepo" >> $env:GITHUB_ENV
           "METAL2VULKAN_DIR=$m2vRepo" >> $env:GITHUB_ENV
           "SHORT_COMMIT=$short" >> $env:GITHUB_ENV
-          "RELEASE_ID=$releaseId" >> $env:GITHUB_ENV
           "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
           "XDG_DATA_HOME=$(Join-Path $env:RUNNER_TEMP 'xdg-data')" >> $env:GITHUB_ENV
           "XDG_CACHE_HOME=$(Join-Path $env:RUNNER_TEMP 'xdg-cache')" >> $env:GITHUB_ENV
@@ -250,6 +223,8 @@ jobs:
             -TempRoot $env:RUNNER_TEMP `
             -Channel alpha `
             -ReleaseId $env:RELEASE_ID `
+            -SuspendCompatID $env:SUSPEND_COMPAT_ID `
+            -PackagingCommit $env:GITHUB_SHA `
             -Patches $applied
 
       - name: Alpha entry gate
@@ -260,6 +235,7 @@ jobs:
           & ./packaging/windows-runtime/scripts/check-runtime-alpha.ps1 `
             -OutDir (Join-Path $env:RUNNER_TEMP 'releases') `
             -Commit $env:RELEASE_ID -RequireSlim -RequiredCapability vm-suspend `
+            -RequiredSuspendCompatID $env:SUSPEND_COMPAT_ID -RequiredPackagingCommit $env:GITHUB_SHA `
             -Zstd (Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe') `
             -AppliedPatches @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })
 
@@ -298,6 +274,7 @@ jobs:
             ForEach-Object { Join-Path $dir $_ }
           $applied = if ($env:APPLIED_PATCHES) { ($env:APPLIED_PATCHES -split ',' | ForEach-Object { "- ``$_``" }) -join "`n" } else { '- (none)' }
           $merged = if ($env:MERGED) { "`n`nAlready upstream, skipped (retire from patches/): $env:MERGED" } else { '' }
+          $compatibility = if ($env:SUSPEND_PREDECESSOR) { "`nVerified against $env:SUSPEND_PREDECESSOR. $env:SUSPEND_VERIFICATION" } else { '' }
           $notes = @"
           **Alpha** runtime (``$c``), built from [the Reims vGPU fork@$short]($sourceRepo/commit/${{ needs.resolve.outputs.commit }}).
 
@@ -307,6 +284,9 @@ jobs:
           $applied$merged
 
           The optional ``reims-runtime-symbols-$c.tar.zst`` contains matching debug files for crash analysis.
+
+          Packaging commit: ``$env:GITHUB_SHA``
+          Suspend compatibility ID: ``$env:SUSPEND_COMPAT_ID``$compatibility
 
           Build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
           "@

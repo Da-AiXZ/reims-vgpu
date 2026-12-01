@@ -49,6 +49,10 @@ param(
     # Release identifier for archive names and manifest.commit (defaults to short
     # upstream commit; e.g. "3731afd-p2" for a patch-queue rebuild of 3731afd).
     [string]$ReleaseId  = '',
+    [ValidatePattern('^(?:[0-9a-f]{7,40})?$')]
+    [string]$SuspendCompatID = '',
+    [ValidatePattern('^(?:[0-9a-f]{40})?$')]
+    [string]$PackagingCommit = '',
     # Names from patches/series.txt actually applied. Not given: all of them.
     # Given but empty: none (every patch already upstream).
     [string[]]$Patches  = @()
@@ -128,6 +132,9 @@ foreach ($p in @($ctlExe, $utilExe, $qemuExe)) {
 $commit      = (git -C $ReimsRepo rev-parse --short HEAD).Trim()
 $fullCommit  = (git -C $ReimsRepo rev-parse HEAD).Trim()
 $id          = if ($ReleaseId -and $ReleaseId.Trim()) { $ReleaseId.Trim() } else { $commit }
+if ($SuspendCompatID -and $id -cnotmatch ('^' + [regex]::Escape($SuspendCompatID) + '(?:-p[1-9][0-9]*)?$')) {
+    throw "Suspend compatibility ID $SuspendCompatID does not match release $id"
+}
 $qemuRepo    = Join-Path $ReimsRepo 'vendor\qemu'
 $qemuCommit  = (git -C $qemuRepo rev-parse HEAD).Trim()
 $reimsOrigin = git -C $ReimsRepo config --get remote.origin.url 2>$null
@@ -549,6 +556,8 @@ $manifest = [ordered]@{
     raw_bytes          = [int64]((Get-ChildItem -LiteralPath $bundleDir -Recurse -File | Measure-Object Length -Sum).Sum)  # Add the manifest's own size after writing it below.
     sha256             = $hashes
 }
+if ($SuspendCompatID) { $manifest['suspend_compat_id'] = $SuspendCompatID }
+if ($PackagingCommit) { $manifest['packaging_commit'] = $PackagingCommit }
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
 $manifest.raw_bytes += (Get-Item -LiteralPath "$bundleDir\manifest.json").Length
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
