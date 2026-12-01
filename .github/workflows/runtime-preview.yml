@@ -27,7 +27,7 @@ concurrency:
 
 env:
   UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
-  UPSTREAM_BRANCH: codex/intel-vm-suspend
+  UPSTREAM_BRANCH: codex/win32-disk-aio
 
 jobs:
   resolve:
