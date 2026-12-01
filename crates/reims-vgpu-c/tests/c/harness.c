@@ -241,6 +241,11 @@ static void check_graphics(void) {
     CHECK(wait_for(&graphics_moved, 2));
     at = rvg_graphics_device_cursor_position(d);
     CHECK(at.x == 0 && at.y == 0);
+    CHECK_STATUS(rvg_graphics_device_quiesce(d), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_snapshot_save(d, NULL, NULL), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_snapshot_load(d, NULL, 1), RVG_ERR_INVALID_ARGUMENT);
+    rvg_graphics_snapshot_free(NULL, 0);
+    CHECK_STATUS(rvg_graphics_device_unquiesce(d), RVG_OK);
     rvg_graphics_device_release(d);
 #if defined(_WIN32)
     CloseHandle(bell);
