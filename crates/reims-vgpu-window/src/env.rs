@@ -14,6 +14,10 @@
 //!   no window ever captures the keyboard or the pointer ([`crate::capture`]). `1`, `true`,
 //!   `yes` or `on` turns it on. Default: [`CAPTURE_DEFAULT`]. reims-ctl sets it from a VM's
 //!   settings.
+//! - `REIMS_VGPU_WINDOW_FIXED_MODE`: `1`, `true`, `yes` or `on`, in any case, decouples the
+//!   guest's display mode from the window's pixel size so the display keeps offering the
+//!   configured resolution (e.g. 5120x2880 HiDPI supersampled into a 4K borderless window) and
+//!   scales the frame on the GPU. Default: off.
 
 use std::sync::OnceLock;
 
@@ -25,6 +29,8 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
 pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 /// The capture switch's variable.
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
+/// The fixed guest mode switch's variable.
+pub const FIXED_MODE_VAR: &str = "REIMS_VGPU_WINDOW_FIXED_MODE";
 
 /// Whether a click into the image captures input where the capture switch is unset.
 pub const CAPTURE_DEFAULT: bool = true;
@@ -40,6 +46,8 @@ pub struct Settings {
     pub window_impl: WindowImpl,
     /// Whether a click into the image captures input; off, nothing ever does.
     pub capture: bool,
+    /// Keep offering the configured guest resolution instead of following the window's pixels.
+    pub fixed_mode: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +57,7 @@ impl Default for Settings {
             screens: Vec::new(),
             window_impl: WindowImpl::AppKit,
             capture: CAPTURE_DEFAULT,
+            fixed_mode: false,
         }
     }
 }
@@ -116,6 +125,11 @@ fn parse_screens(value: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Whether fixed guest mode is on (`1`, `true`, `yes` or `on`, in any case); default off.
+pub fn parse_fixed_mode(value: Option<&str>) -> bool {
+    value.is_some_and(parse_switch)
+}
+
 /// The process's settings, read from its environment the first time they are asked for. A
 /// value that is not UTF-8 counts as unset.
 pub fn settings() -> &'static Settings {
@@ -126,6 +140,7 @@ pub fn settings() -> &'static Settings {
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
+            fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })

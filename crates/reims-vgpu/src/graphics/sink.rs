@@ -239,6 +239,8 @@ pub(crate) struct ScanoutDraw<P: Platform> {
     ramps: Mutex<Vec<(u64, P::Texture)>>,
     /// The scanout's ramp, made at its first use; `None` inside where the platform refused it.
     scanout_ramp: Kept<ScanoutRead<P>>,
+    /// Staging texture used to GPU-scale a raw scanout whose size differs from the window's image.
+    scanout_stage: Mutex<Option<P::Texture>>,
     /// What draws the guest's cursor where the window draws it (`cursor`): its pipelines and its
     /// glyph's texture, made at their first use.
     cursor: Mutex<CursorPass<P>>,
@@ -568,6 +570,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             color_table: Mutex::new(None),
             ramps: Mutex::default(),
             scanout_ramp: Kept::new(),
+            scanout_stage: Mutex::new(None),
             cursor: Mutex::new(CursorPass::cursor()),
             overlay: Mutex::new(CursorPass::overlay()),
             #[cfg(test)]
@@ -607,6 +610,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         *self.color_table.lock() = None;
         self.ramps.lock().clear();
         self.scanout_ramp.forget();
+        *self.scanout_stage.lock() = None;
         *self.cursor.lock() = CursorPass::cursor();
         *self.overlay.lock() = CursorPass::overlay();
     }
@@ -900,7 +904,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         if let Some((surface, view, hold)) = self.presented.shown() {
             let (from, to) = (surface.pixel_format(), texture.pixel_format());
             self.presented.seen_format(from, to);
-            let copied = BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to);
+            let same_size = surface.width() == region.width && surface.height() == region.height;
+            let copied = same_size && BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to);
             let drawn = if color.is_none() && copied {
                 self.encode_surface(&surface, texture, region)
             } else {
@@ -1463,6 +1468,15 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
     fn encode_scanout(&self, texture: &P::Texture, region: PixelRect) -> Option<P::CommandBuffer> {
         let scanout = (*self.shown.scanout.lock())?;
         let (buffer, source_offset) = self.scanout_buffer(&scanout)?;
+        let (sw, sh) = (u64::from(scanout.width), u64::from(scanout.height));
+        if sw > 0
+            && sh > 0
+            && (sw != region.width || sh != region.height)
+            && let Some(cb) =
+                self.encode_scanout_scaled(&scanout, &buffer, source_offset, texture, region)
+        {
+            return Some(cb);
+        }
         let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
         let (texture_width, texture_height) = (texture.width(), texture.height());
         let x = region.x.min(texture_width);
@@ -1569,6 +1583,62 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         })
     }
 
+    /// Stages `scanout` into a `BGRA8Unorm` texture and scales it into `texture` at `region` via
+    /// the linear-filtered display present shader (used when guest mode != window pixels, e.g.
+    /// `REIMS_VGPU_WINDOW_FIXED_MODE=1` during boot/Recovery).
+    fn encode_scanout_scaled(
+        &self,
+        scanout: &Scanout,
+        buffer: &P::Buffer,
+        source_offset: u64,
+        texture: &P::Texture,
+        region: PixelRect,
+    ) -> Option<P::CommandBuffer> {
+        let (sw, sh) = (u64::from(scanout.width), u64::from(scanout.height));
+        let stage = {
+            let mut slot = self.scanout_stage.lock();
+            let reuse = slot
+                .as_ref()
+                .is_some_and(|t| t.width() == sw && t.height() == sh);
+            if !reuse {
+                let desc = self.platform.texture_descriptor(&TextureDesc {
+                    pixel_format: 80,
+                    width: sw,
+                    height: sh,
+                    usage: RAMP_USAGE,
+                    resource_options: Some(PRIVATE),
+                    ..TextureDesc::default()
+                });
+                let made = no_catch(self.device.new_texture(OnFault::Die, &desc))?;
+                *slot = Some(made);
+            }
+            slot.as_ref()?.clone_ref()
+        };
+        let command_buffer = no_catch(self.queue.command_buffer(OnFault::Die))?;
+        let blit = Open::new(
+            no_catch(command_buffer.blit_encoder(OnFault::Die))?,
+            end_blit::<P>,
+        );
+        let stride = u64::from(scanout.stride);
+        no_catch(blit.get().encode(
+            OnFault::Die,
+            BlitCmd::CopyBufferToTexture {
+                source_buffer: buffer,
+                source_offset,
+                source_bytes_per_row: stride,
+                source_bytes_per_image: stride * sh,
+                source_size: MtlSize::new(sw, sh, 1),
+                destination_texture: &stage,
+                destination_slice: 0,
+                destination_level: 0,
+                destination_origin: MtlOrigin::new(0, 0, 0),
+            },
+        ));
+        blit.end();
+        self.encode_converted_into(&command_buffer, &stage, texture, region)?;
+        Some(command_buffer)
+    }
+
     /// A command buffer of the sink's queue with the presented `surface` drawn into `texture` at
     /// `region` by the display's present shaders, which convert its format to the drawable's,
     /// after a clear of the drawable to black where `region` does not cover it ([`pass_load`]);
@@ -1580,12 +1650,25 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         texture: &P::Texture,
         region: PixelRect,
     ) -> Option<P::CommandBuffer> {
+        let command_buffer = self.surface_command_buffer()?;
+        self.encode_converted_into(&command_buffer, surface, texture, region)?;
+        Some(command_buffer)
+    }
+
+    /// Encodes the linear-filtered display present shader drawing `surface` into `texture` at
+    /// `region` on `command_buffer`.
+    fn encode_converted_into(
+        &self,
+        command_buffer: &P::CommandBuffer,
+        surface: &P::Texture,
+        texture: &P::Texture,
+        region: PixelRect,
+    ) -> Option<()> {
         let converter = self.converter()?;
         let pipeline = converter.pipelines.pipeline_for(PipelineKey {
             format: texture.pixel_format(),
             gamma: false,
         })?;
-        let command_buffer = self.surface_command_buffer()?;
         let (texture_width, texture_height) = (texture.width(), texture.height());
         let x = region.x.min(texture_width);
         let y = region.y.min(texture_height);
@@ -1657,7 +1740,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
             }
         }
         encoder.end();
-        Some(command_buffer)
+        Some(())
     }
 
     /// Clears all of `texture` to opaque black, in a render pass of `command_buffer` with no

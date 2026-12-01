@@ -5321,19 +5321,35 @@ impl Screen for WindowScreen {
     /// draw).
     fn mode(&self) -> Mode {
         let drawn = *self.shown.drawable.lock();
-        let (width, height) = geometry::offered_mode(drawn.map_or_else(
-            || {
-                let (w, h) = self.window.offered().unwrap_or((1920, 1080));
-                (u64::from(w), u64::from(h))
-            },
-            |d| d.pixels,
-        ));
+        let fixed = reims_vgpu_window::env::settings().fixed_mode;
+        let offered = self
+            .window
+            .offered()
+            .map(|(w, h)| (u64::from(w), u64::from(h)));
+        let raw = if fixed {
+            offered
+                .or_else(|| drawn.map(|d| d.pixels))
+                .unwrap_or((1920, 1080))
+        } else {
+            drawn.map_or_else(|| offered.unwrap_or((1920, 1080)), |d| d.pixels)
+        };
+        let (width, height) = geometry::offered_mode(raw);
         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
+        let clamped_w = clamp(width);
+        let clamped_h = clamp(height);
+        let scale_120ths = drawn.map_or(0, |d| {
+            let eff = if fixed && d.pixels.0 > 0 {
+                d.scale * (f64::from(clamped_w) / f64::from(clamp(d.pixels.0)))
+            } else {
+                d.scale
+            };
+            scale_in_120ths(eff)
+        });
         Mode {
-            width: clamp(width),
-            height: clamp(height),
+            width: clamped_w,
+            height: clamped_h,
             refresh_mhz: self.refresh_mhz,
-            scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
+            scale_120ths,
         }
     }
 
