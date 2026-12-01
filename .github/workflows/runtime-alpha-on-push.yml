@@ -7,6 +7,10 @@ on:
 permissions:
   actions: write
 
+concurrency:
+  group: queue-runtime-alpha
+  cancel-in-progress: true
+
 jobs:
   alpha:
     if: github.repository == 'reims-go/reims-vgpu'
@@ -18,4 +22,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run runtime-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
-            -f upstream_commit="$GITHUB_SHA" -f publish=true
+            -f upstream_commit="$GITHUB_SHA" -f publish=true -f supersede=true
