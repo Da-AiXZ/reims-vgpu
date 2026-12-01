@@ -1,0 +1,11 @@
+{
+  "capabilities": [
+    "display-fixed-mode",
+    "nested-virt-nonfatal",
+    "vm-suspend",
+    "win10-compat",
+    "win10-startup-ipis",
+    "win32-coroutine-fiber",
+    "win32-unicode-input"
+  ]
+}
