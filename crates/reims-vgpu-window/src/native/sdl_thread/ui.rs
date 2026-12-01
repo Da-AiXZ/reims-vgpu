@@ -185,6 +185,7 @@ fn start_video() -> bool {
     }
     #[cfg(target_os = "windows")]
     super::super::windows::install_unicode_input_hook();
+    crate::drop::install_host_drop_forwarder();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);

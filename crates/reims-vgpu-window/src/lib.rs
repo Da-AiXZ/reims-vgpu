@@ -64,6 +64,8 @@ pub mod scroll;
 // The SDL3 window: Linux's and Windows's (`native/sdl_thread.rs`), and macOS's with the
 // `macos-sdl` feature, behind `REIMS_VGPU_WINDOW_IMPL`.
 #[cfg(any(target_os = "linux", target_os = "windows", feature = "macos-sdl"))]
+mod drop;
+#[cfg(any(target_os = "linux", target_os = "windows", feature = "macos-sdl"))]
 mod sdl;
 
 pub use config::{
