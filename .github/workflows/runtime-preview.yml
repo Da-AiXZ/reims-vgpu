@@ -1,6 +1,10 @@
 name: Publish Runtime Preview
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - "packaging/windows-runtime/**"
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
@@ -23,7 +27,7 @@ permissions:
 
 concurrency:
   group: build-runtime
-  cancel-in-progress: false
+  queue: max
 
 env:
   UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
@@ -41,7 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WANT: ${{ inputs.upstream_commit }}
-          REBUILD: ${{ inputs.rebuild }}
+          REBUILD: ${{ github.event_name == 'push' || inputs.rebuild }}
         run: |
           set -euo pipefail
           git clone -q --filter=blob:none --no-checkout --single-branch --branch "$UPSTREAM_BRANCH" "$UPSTREAM_URL" up
@@ -244,7 +248,7 @@ jobs:
           retention-days: 14
 
       - name: Publish alpha prerelease (never stable)
-        if: github.event_name == 'schedule' || inputs.publish
+        if: github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MERGED: ${{ steps.patches.outputs.merged }}
@@ -271,5 +275,5 @@ jobs:
 
           Build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
           "@
-          gh release create "runtime-$c" @assets --repo $env:GITHUB_REPOSITORY --target '${{ needs.resolve.outputs.commit }}' --prerelease --title "Portable Runtime runtime-$c (alpha)" --notes $notes
+          gh release create "runtime-$c" @assets --repo $env:GITHUB_REPOSITORY --target '${{ needs.resolve.outputs.commit }}' --prerelease --latest=false --title "Portable Runtime runtime-$c (alpha)" --notes $notes
           if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)" }
