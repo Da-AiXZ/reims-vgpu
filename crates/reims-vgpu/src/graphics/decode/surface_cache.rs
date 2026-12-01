@@ -3589,6 +3589,18 @@ impl<P: Platform> SurfaceCaches<P> {
             .map(|c| c.length)
     }
 
+    /// Marks a deferred cache (and optional shape) as populated after snapshot texture restore.
+    pub(crate) fn mark_restored_texture(&mut self, block: u64, shape_id: Option<u64>) {
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            cache.written = true;
+            cache.first_fill = None;
+            cache.zeros = false;
+            if let Some(id) = shape_id {
+                cache.shapes.mark_restored(id);
+            }
+        }
+    }
+
     /// The cache of the block `m` names where the block has no view: a deferred block's while its
     /// pages are not named, or where they are copied, and a cache made with its pages copied
     /// ([`Caches::make_copied`]); where the block's size holds the `m.block_size` bytes `m` names
@@ -8337,6 +8349,171 @@ impl<P: Platform> Caches<P> {
     /// `trace`: `done` once the pages hold the cache, or `failed` where the platform raised at
     /// the copy.
     #[allow(clippy::too_many_arguments)] // the download's, and its trace
+    /// Returns all currently tracked surface cache block offsets for pre-snapshot flushing.
+    pub(crate) fn attached_live_blocks(&self) -> Vec<u64> {
+        self.lock()
+            .by_block
+            .iter()
+            .filter(|(_, c)| c.pages.is_some())
+            .map(|(&block, _)| block)
+            .collect()
+    }
+
+    /// Exports GPU buffer contents for deferred IOSurface device caches whose guest pages
+    /// are not named (`pages.is_none()`), flushing any dirty per-shape textures into the
+    /// cache's backing buffer first so VA-API decoded video frames and unattached WindowServer
+    /// surfaces survive suspend/resume intact.
+    pub(crate) fn export_unattached(
+        &self,
+        device: &P::Device,
+    ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
+        let need_mem: Vec<P::Buffer> = {
+            let state = self.lock();
+            state
+                .by_block
+                .values()
+                .filter(|c| {
+                    c.pages.is_none()
+                        && !c.device.memory_made()
+                        && c.shapes.iter().any(|s| s.dirty)
+                })
+                .map(|c| c.device.clone_ref())
+                .collect()
+        };
+        self.make_memory(need_mem, MemoryFor::WriteBack);
+
+        let mut flushed_any = false;
+        {
+            let mut state = self.lock();
+            let dirty_blocks: Vec<u64> = state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.shapes.iter().any(|s| s.dirty))
+                .map(|(&b, _)| b)
+                .collect();
+            if !dirty_blocks.is_empty() {
+                if !state
+                    .make_transfer(device)
+                    .map_err(|_| "snapshot_save: surface cache transfer init failed")?
+                {
+                    return Err("snapshot_save: surface cache transfer queue unavailable");
+                }
+                for block in dirty_blocks {
+                    let cb_opt = {
+                        let transfer = state
+                            .transfer
+                            .as_mut()
+                            .ok_or("snapshot_save: surface cache transfer missing")?;
+                        transfer
+                            .queue
+                            .command_buffer(ON)
+                            .map_err(|_| "snapshot_save: surface cache command buffer failed")?
+                    };
+                    let Some(cb) = cb_opt else {
+                        return Err("snapshot_save: surface cache command buffer unavailable");
+                    };
+                    let Some(cache) = state.by_block.get_mut(&block) else {
+                        continue;
+                    };
+                    if !cache.copy_through(MemoryFor::WriteBack) {
+                        return Err("snapshot_save: deferred surface cache allocation failed");
+                    }
+                    let back = shapes::write_back::<P>(&cb, &cache.device, &cache.shapes, |s| {
+                        s.dirty
+                    })
+                    .map_err(|_| "snapshot_save: surface cache shape write_back failed")?;
+                    cache.wrote_shapes(&back);
+                    state.owed_commits.push(cb);
+                    flushed_any = true;
+                }
+            }
+        }
+        if flushed_any {
+            device.wait_idle();
+        }
+
+        let mut to_read: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.device.memory_made())
+                .map(|(&block, c)| (block, c.device.clone_ref()))
+                .collect()
+        };
+        to_read.sort_by_key(|(block, _)| *block);
+
+        let mut out = Vec::with_capacity(to_read.len());
+        for (block, buf) in to_read {
+            match device.read_standalone_buffer(&buf)? {
+                Some(bytes) => out.push((block, bytes)),
+                None => return Err("snapshot_save: unattached surface cache buffer unreadable"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restores GPU buffer contents for deferred unattached IOSurface device caches.
+    pub(crate) fn import_unattached(
+        &self,
+        device: &P::Device,
+        entries: &[(u64, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            let mut out = Vec::with_capacity(entries.len());
+            for (block, _) in entries {
+                let cache = state
+                    .by_block
+                    .get(block)
+                    .ok_or("snapshot_load: missing unattached surface cache")?;
+                out.push((*block, cache.device.clone_ref()));
+            }
+            out
+        };
+        let need_mem: Vec<P::Buffer> = targets
+            .iter()
+            .filter(|(_, b)| !b.memory_made())
+            .map(|(_, b)| b.clone_ref())
+            .collect();
+        self.make_memory(need_mem, MemoryFor::Fill);
+
+        for ((block, buf), (_, bytes)) in targets.iter().zip(entries.iter()) {
+            if !buf.memory_made() {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to allocate memory for unattached surface cache {block:#x}"
+                );
+                return Err("snapshot_load: surface cache memory allocation failed");
+            }
+            if !device.write_standalone_buffer(buf, bytes) {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to upload unattached surface cache {block:#x} ({} bytes)",
+                    bytes.len()
+                );
+                return Err("snapshot_load: surface cache upload failed");
+            }
+        }
+
+        let mut state = self.lock();
+        for (block, _) in entries {
+            if let Some(cache) = state.by_block.get_mut(block) {
+                let _ = cache.copy_through(MemoryFor::Fill);
+                cache.written = true;
+                cache.first_fill = None;
+                cache.zeros = false;
+                cache.lacks = false;
+                cache.changed = Changed::All;
+                cache.shapes.mark_owed_all();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn download(
         &self,
         device: &P::Device,

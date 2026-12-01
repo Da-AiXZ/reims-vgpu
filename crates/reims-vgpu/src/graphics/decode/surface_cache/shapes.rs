@@ -914,6 +914,23 @@ impl<T> ShapeTable<T> {
         shape.map(|s| s.dirty = true).is_some()
     }
 
+    /// Marks a shape whose pixels were directly uploaded during snapshot restore as valid & dirty.
+    pub(crate) fn mark_restored(&mut self, id: u64) {
+        if let Some(s) = self.shapes.iter_mut().find(|s| s.id() == id) {
+            s.owed = false;
+            s.dirty = true;
+            s.cleared = false;
+        }
+    }
+
+    pub(crate) fn mark_owed_all(&mut self) {
+        for s in &mut self.shapes {
+            s.owed = true;
+            s.cleared = false;
+            s.clean();
+        }
+    }
+
     /// A video command buffer wrote the buffer, its decodes' pictures, not the images: every
     /// shape owes a fill from it, its own write before the buffer's lost (the decode writes its
     /// planes whole, and a write it does not cover was copied into the buffer before it ran);
