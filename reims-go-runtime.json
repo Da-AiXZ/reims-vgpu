@@ -1,5 +1,6 @@
 {
   "capabilities": [
+    "client-window-close",
     "display-fixed-mode",
     "nested-virt-nonfatal",
     "vm-suspend",

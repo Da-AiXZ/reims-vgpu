@@ -743,8 +743,10 @@ runtime's own device. The switches above apply, and `resolution=` too.
   the host's arrow shows over the window, and a minimized window is
   restored and raised. Where the window draws no more (its GPU lost, or no
   swapchain), the question shows in SDL's message box instead: zenity's
-  where zenity is installed, else SDL's own X11 dialog. On Windows a task
-  dialog the window owns, Turn Off left of Cancel. Turn Off asks the host
+  where zenity is installed, else SDL's own X11 dialog. On Windows,
+  Reims-Go can handle the close in its own dialog with Shut down, Suspend
+  and Cancel. When the client handoff fails, SDL shows a task dialog the
+  window owns, Turn Off left of Cancel. Turn Off asks the host
   to end the VM; Cancel, or the question dismissed, leaves the window and
   the VM running, nothing held in the guest and the input released. From
   the close to the answer nothing of the window's input reaches the guest:

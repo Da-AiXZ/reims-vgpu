@@ -657,6 +657,8 @@ fn ask_in_a_dialog(id: u64, ids: Vec<u64>) {
     super::ui::post(move || {
         let parent = shell::with_shell(id, |s| (!s.closed).then_some(s.sdl)).flatten();
         let answer = match parent {
+            #[cfg(target_os = "windows")]
+            Some(_) if super::super::windows::request_client_close() => Answer::Delegated,
             Some(parent) => question(parent),
             None => Answer::Cancel,
         };

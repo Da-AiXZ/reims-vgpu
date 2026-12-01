@@ -46,6 +46,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -61,6 +63,7 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -68,6 +71,22 @@ use crate::capture::HostOs;
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
 pub(super) const HOST_OS: HostOs = HostOs::Windows;
+
+/// Asks the Reims-Go desktop instance that started this VM to show its
+/// close dialog. A failed handoff leaves the SDL dialog available.
+pub(super) fn request_client_close() -> bool {
+    let Some(executable) = std::env::var_os("REIMS_GO_VM_CLOSE_EXE") else {
+        return false;
+    };
+    let Ok(name) = std::env::var("REIMS_GO_VM_CLOSE_NAME") else {
+        return false;
+    };
+    Command::new(executable)
+        .arg(format!("--close-vm={name}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 /// Win32 MSG layout matching winuser.h for SDL_SetWindowsMessageHook.
 #[repr(C)]
