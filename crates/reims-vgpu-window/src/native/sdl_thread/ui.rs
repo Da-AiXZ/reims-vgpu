@@ -183,6 +183,8 @@ fn start_video() -> bool {
         );
         return false;
     }
+    #[cfg(target_os = "windows")]
+    super::super::windows::install_unicode_input_hook();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);
