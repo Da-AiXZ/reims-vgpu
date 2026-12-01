@@ -146,6 +146,8 @@ pub struct Ctx {
     /// Whether QEMU takes `-smbios type=17`'s `memory_type`
     /// ([`crate::install::smbios_takes_memory_type`]).
     pub smbios_memory_type: bool,
+    /// Whether this Windows QEMU has the repaired native block AIO backend.
+    pub win32_native_aio: bool,
     /// Whether QEMU's own window can open ([`crate::host::has_screen`]).
     pub screen: bool,
     /// The option ROM of reims-vgpu's own device, which its `romfile` names
@@ -195,14 +197,13 @@ pub fn opt(s: &str) -> String {
     s.replace(',', ",,")
 }
 
-/// Compute the qcow2 L2 cache size in MiB needed to cover the full virtual disk
-/// (`virtual_size / cluster_size * 8` bytes), clamped to `..=32 MiB`, returning `Some(mib)` only
-/// when the image needs more than QEMU's 8 MiB non-Linux default.
+/// Size the qcow2 L2 cache for the full disk, capped at 32 MiB, when it needs more
+/// than QEMU's 8 MiB non-Linux default.
 fn qcow2_l2_cache_mib(path: &Path) -> Option<u64> {
     use std::io::Read;
-    let mut hdr = [0u8; 32];
+    let mut hdr = [0u8; 80];
     let mut f = std::fs::File::open(path).ok()?;
-    f.read_exact(&mut hdr).ok()?;
+    f.read_exact(&mut hdr[..32]).ok()?;
     if &hdr[0..4] != b"QFI\xfb" {
         return None;
     }
@@ -217,7 +218,15 @@ fn qcow2_l2_cache_mib(path: &Path) -> Option<u64> {
     let virtual_size = u64::from_be_bytes(hdr[24..32].try_into().ok()?);
     let cluster_size = 1u64 << cluster_bits;
     let clusters = virtual_size.div_ceil(cluster_size);
-    let l2_bytes = clusters.saturating_mul(8);
+    let mut entry_bytes = 8;
+    if version == 3 {
+        f.read_exact(&mut hdr[32..]).ok()?;
+        let incompatible_features = u64::from_be_bytes(hdr[72..80].try_into().ok()?);
+        if incompatible_features & (1 << 4) != 0 {
+            entry_bytes = 16;
+        }
+    }
+    let l2_bytes = clusters.saturating_mul(entry_bytes);
     let mib = l2_bytes.div_ceil(1024 * 1024).min(32);
     (mib > 8).then_some(mib)
 }
@@ -411,6 +420,14 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         if let Some(mib) = qcow2_l2_cache_mib(&vm.disk()) {
             disk.push_str(&format!(",l2-cache-size={mib}M"));
         }
+    }
+    if ctx.win32_native_aio
+        && matches!(
+            q.disk_controller,
+            DiskController::Nvme | DiskController::Virtio
+        )
+    {
+        disk.push_str(",aio=native");
     }
     // An install's flushes, which the module's doc measures, are dropped while the installer is
     // attached.
@@ -893,6 +910,7 @@ pub(crate) mod tests {
             nested_vmx: false,
             avx512_xstate: false,
             smbios_memory_type: true,
+            win32_native_aio: false,
             screen: true,
             graphics_rom: "/d/firmware/ReimsGraphics-0123456789abcdef.rom".into(),
             arm64: None,
@@ -1870,6 +1888,56 @@ pub(crate) mod tests {
                  discard=unmap"
             ]
         ));
+    }
+
+    #[test]
+    fn only_patched_windows_qemu_gets_native_aio_on_the_system_disk() {
+        let mut vm = q35_vm();
+        for controller in [
+            DiskController::Nvme,
+            DiskController::Virtio,
+            DiskController::Ahci,
+        ] {
+            vm.config.q35.as_mut().unwrap().disk_controller = controller;
+            for supported in [false, true] {
+                let c = Ctx {
+                    win32_native_aio: supported,
+                    ..ctx(Host {
+                        os: Os::Windows,
+                        ..linux()
+                    })
+                };
+                let args = invocation(&vm, &c).unwrap().args;
+                let disk = args.iter().find(|arg| arg.starts_with("id=disk,")).unwrap();
+                assert_eq!(
+                    disk.split(',').any(|opt| opt == "aio=native"),
+                    supported
+                        && matches!(controller, DiskController::Nvme | DiskController::Virtio),
+                );
+                assert!(args.iter().filter(|arg| arg.contains("aio=native")).count() <= 1);
+                assert!(!disk.contains("cache.no-flush"));
+            }
+        }
+    }
+
+    #[test]
+    fn extended_l2_uses_twice_the_cache_per_cluster() {
+        let path = std::env::temp_dir().join(format!(
+            "reims-ctl-extended-l2-{}.qcow2",
+            std::process::id()
+        ));
+        let mut hdr = [0u8; 104];
+        hdr[..4].copy_from_slice(b"QFI\xfb");
+        hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
+        hdr[20..24].copy_from_slice(&16u32.to_be_bytes());
+        hdr[24..32].copy_from_slice(&(128u64 << 30).to_be_bytes());
+        std::fs::write(&path, hdr).unwrap();
+        assert_eq!(qcow2_l2_cache_mib(&path), Some(16));
+        hdr[72..80].copy_from_slice(&(1u64 << 4).to_be_bytes());
+        std::fs::write(&path, hdr).unwrap();
+        let extended_size = qcow2_l2_cache_mib(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(extended_size, Some(32));
     }
 
     #[test]

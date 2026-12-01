@@ -524,6 +524,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
     };
     let avx512_xstate = avx512_xstate(vm, host, &qemu);
     let smbios_memory_type = smbios_memory_type(vm, &qemu);
+    let win32_native_aio = win32_native_aio(vm, host, &qemu);
     Ok(Ctx {
         host,
         qemu,
@@ -532,6 +533,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
         nested_vmx: crate::host::kvm_nested_vmx(),
         avx512_xstate,
         smbios_memory_type,
+        win32_native_aio,
         screen,
         graphics_rom: graphics_rom(vm)?,
         arm64,
@@ -554,6 +556,14 @@ fn avx512_xstate(vm: &Vm, host: Host, qemu: &Path) -> bool {
 /// ([`crate::install::smbios_takes_memory_type`]). An arm64 VM's command has no `-smbios`.
 fn smbios_memory_type(vm: &Vm, qemu: &Path) -> bool {
     vm.config.profile == Profile::Q35X86_64 && crate::install::smbios_takes_memory_type(qemu)
+}
+
+/// A version number alone does not distinguish the fixed Windows block backend.
+fn win32_native_aio(vm: &Vm, host: Host, qemu: &Path) -> bool {
+    host.os == Os::Windows
+        && vm.config.profile == Profile::Q35X86_64
+        && crate::install::qemu_version(qemu)
+            .is_some_and(|version| version.ends_with(" [reims-win32-native-aio]"))
 }
 
 /// The option ROM of reims-vgpu's own device, written into the data directory for an x86-64 VM
@@ -609,6 +619,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
         let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
         let avx512_xstate = avx512_xstate(vm, host, &qemu);
         let smbios_memory_type = smbios_memory_type(vm, &qemu);
+        let win32_native_aio = win32_native_aio(vm, host, &qemu);
         Ctx {
             host,
             qemu,
@@ -617,6 +628,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
             nested_vmx: crate::host::kvm_nested_vmx(),
             avx512_xstate,
             smbios_memory_type,
+            win32_native_aio,
             screen: crate::host::has_screen(&vm.config.extra_env),
             graphics_rom: graphics_rom(vm).unwrap_or_else(|_| crate::prebuilt::graphics_rom_path()),
             arm64: (vm.config.profile == Profile::VmappleArm64).then(|| qemu::Arm64Boot {
