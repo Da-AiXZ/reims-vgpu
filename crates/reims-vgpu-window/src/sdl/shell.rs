@@ -320,6 +320,7 @@ pub(crate) fn event(event: &SDL_Event) {
         SDL_EVENT_DROP_BEGIN.0,
         SDL_EVENT_DROP_POSITION.0,
         SDL_EVENT_DROP_FILE.0,
+        SDL_EVENT_DROP_TEXT.0,
         SDL_EVENT_DROP_COMPLETE.0,
     ]
     .contains(&kind);
@@ -432,6 +433,19 @@ impl Shell {
                         .into_owned();
                     self.drop_batch
                         .file(path, Some((f64::from(drop.x), f64::from(drop.y))));
+                }
+                false
+            }
+            k if k == SDL_EVENT_DROP_TEXT.0 => {
+                // SAFETY: the event type selects the drop member.
+                let drop = unsafe { event.drop };
+                if !drop.data.is_null() {
+                    // SAFETY: SDL3 owns this NUL-terminated text for the event's lifetime.
+                    let text = unsafe { std::ffi::CStr::from_ptr(drop.data) }
+                        .to_string_lossy()
+                        .into_owned();
+                    self.drop_batch
+                        .text(text, Some((f64::from(drop.x), f64::from(drop.y))));
                 }
                 false
             }

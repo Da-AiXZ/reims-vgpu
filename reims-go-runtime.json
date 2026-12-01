@@ -8,6 +8,7 @@
     "win10-startup-ipis",
     "win32-coroutine-fiber",
     "win32-unicode-input",
-    "window-file-drop"
+    "window-file-drop",
+    "window-text-drop"
   ]
 }

@@ -1,4 +1,4 @@
-//! Collects a window's SDL file drop and forwards it to the local host bridge.
+//! Collects a window's SDL file or text drop and forwards it to the local host bridge.
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -12,7 +12,10 @@ use crate::geometry::{self, Rect};
 /// Maximum number of files forwarded in a single drop.
 const MAX_DROP_PATHS: usize = 256;
 
-/// Files and guest-image coordinates for one completed host drop.
+/// Maximum joined UTF-8 text size forwarded in a single drop.
+const MAX_DROP_TEXT_BYTES: usize = 128 << 10;
+
+/// Drop contents and guest-image coordinates for one completed host drop.
 #[derive(Debug)]
 pub(crate) struct DropPayload {
     /// Guest display port that received the drop.
@@ -25,6 +28,8 @@ pub(crate) struct DropPayload {
     pub in_image: bool,
     /// Host paths in the order SDL delivered them.
     pub paths: Vec<String>,
+    /// Joined text for a drop without files.
+    pub text: Option<String>,
 }
 
 /// Maps a window point to the guest image, using its center when geometry is unavailable.
@@ -47,11 +52,15 @@ pub(crate) fn normalize_point(point: Option<(f64, f64)>, image: Rect) -> (f64, f
     )
 }
 
-/// Drop state for one SDL window, active from begin or the first file or position.
+/// Drop state for one SDL window, active from begin or the first file, text or position.
 #[derive(Debug, Default)]
 pub(crate) struct DropBatch {
-    /// Paths for the active batch. An idle window has no batch.
+    /// Host paths collected for this batch.
     paths: Option<Vec<String>>,
+    /// Nonempty input chunks in delivery order, bounded before joining.
+    texts: Option<Vec<String>>,
+    /// Joined bytes consumed, saturated at the limit once a chunk is truncated.
+    text_bytes: usize,
     /// Most recent finite position, in SDL window coordinates.
     last_pos: Option<(f64, f64)>,
 }
@@ -60,6 +69,8 @@ impl DropBatch {
     /// Starts a new batch, discarding an unfinished drop.
     pub(crate) fn begin(&mut self) {
         self.paths = Some(Vec::new());
+        self.texts = None;
+        self.text_bytes = 0;
         self.last_pos = None;
     }
 
@@ -84,7 +95,33 @@ impl DropBatch {
         }
     }
 
-    /// Finishes this batch and yields its files and normalized drop position.
+    /// Collects UTF-8 text up to the byte limit, including separators between chunks.
+    pub(crate) fn text(&mut self, chunk: String, pos: Option<(f64, f64)>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.last_pos.is_none() && let Some((x, y)) = pos {
+            self.position(x, y);
+        }
+        if self.text_bytes == MAX_DROP_TEXT_BYTES {
+            return;
+        }
+        let separator = usize::from(self.texts.is_some());
+        let remaining = MAX_DROP_TEXT_BYTES - self.text_bytes - separator;
+        let texts = self.texts.get_or_insert_with(Vec::new);
+        if chunk.len() > remaining {
+            let kept = &chunk[..chunk.floor_char_boundary(remaining)];
+            if !kept.is_empty() {
+                texts.push(kept.to_owned());
+            }
+            self.text_bytes = MAX_DROP_TEXT_BYTES;
+        } else {
+            self.text_bytes += separator + chunk.len();
+            texts.push(chunk);
+        }
+    }
+
+    /// Finishes this batch and yields its files or text and normalized drop position.
     pub(crate) fn complete(
         &mut self,
         display_index: u64,
@@ -92,7 +129,14 @@ impl DropBatch {
         pos: Option<(f64, f64)>,
     ) -> Option<DropPayload> {
         let point = self.last_pos.take().or(pos);
-        let paths = self.paths.take().filter(|paths| !paths.is_empty())?;
+        let paths = self.paths.take().unwrap_or_default();
+        let texts = self.texts.take();
+        self.text_bytes = 0;
+        let text = if paths.is_empty() {
+            Some(texts.filter(|chunks| !chunks.is_empty())?.join("\n"))
+        } else {
+            None
+        };
         let (norm_x, norm_y, in_image) = normalize_point(point, image);
         Some(DropPayload {
             display_index,
@@ -100,45 +144,58 @@ impl DropBatch {
             norm_y,
             in_image,
             paths,
+            text,
         })
     }
 
-    /// Discards any files and position when the window closes.
+    /// Discards drop contents and position when the window closes.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
-/// Encodes the drop as UTF-8 JSON, escaping path characters required by RFC 8259.
+/// Appends one quoted string with RFC 8259 escapes.
+fn push_json_string(json: &mut String, value: &str) {
+    json.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => json.push_str("\\\""),
+            '\\' => json.push_str("\\\\"),
+            '\u{8}' => json.push_str("\\b"),
+            '\u{c}' => json.push_str("\\f"),
+            '\n' => json.push_str("\\n"),
+            '\r' => json.push_str("\\r"),
+            '\t' => json.push_str("\\t"),
+            '\0'..='\u{1f}' => {
+                // Writing to a String is infallible.
+                let _ = write!(json, "\\u{:04x}", u32::from(ch));
+            }
+            _ => json.push(ch),
+        }
+    }
+    json.push('"');
+}
+
+/// Encodes a file or text drop as UTF-8 JSON.
 pub(crate) fn encode_drop_json(payload: &DropPayload) -> String {
     let mut json = format!(
-        r#"{{"display_index":{},"norm_x":{},"norm_y":{},"in_image":{},"paths":["#,
+        r#"{{"display_index":{},"norm_x":{},"norm_y":{},"in_image":{}"#,
         payload.display_index, payload.norm_x, payload.norm_y, payload.in_image,
     );
-    for (i, path) in payload.paths.iter().enumerate() {
-        if i != 0 {
-            json.push(',');
-        }
-        json.push('"');
-        for ch in path.chars() {
-            match ch {
-                '"' => json.push_str("\\\""),
-                '\\' => json.push_str("\\\\"),
-                '\u{8}' => json.push_str("\\b"),
-                '\u{c}' => json.push_str("\\f"),
-                '\n' => json.push_str("\\n"),
-                '\r' => json.push_str("\\r"),
-                '\t' => json.push_str("\\t"),
-                '\0'..='\u{1f}' => {
-                    // Writing to a String is infallible.
-                    let _ = write!(json, "\\u{:04x}", u32::from(ch));
-                }
-                _ => json.push(ch),
+    if !payload.paths.is_empty() {
+        json.push_str(r#","paths":["#);
+        for (i, path) in payload.paths.iter().enumerate() {
+            if i != 0 {
+                json.push(',');
             }
+            push_json_string(&mut json, path);
         }
-        json.push('"');
+        json.push(']');
+    } else if let Some(text) = &payload.text {
+        json.push_str(r#","text":"#);
+        push_json_string(&mut json, text);
     }
-    json.push_str("]}");
+    json.push('}');
     json
 }
 
@@ -311,6 +368,74 @@ mod tests {
         assert_eq!(p.paths, (0..256).map(|i| i.to_string()).collect::<Vec<_>>());
     }
 
+    /// URL drops keep their position and subsequent batches join chunks in order.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn collects_url_and_multiline_text() {
+        let mut batch = DropBatch::default();
+        let url = "https://example.org/路径";
+        batch.text(url.into(), Some((20.0, 80.0)));
+        let p = batch.complete(1, IMAGE, None).expect("URL drop");
+        assert_eq!(p.text.as_deref(), Some(url));
+        assert!(p.paths.is_empty());
+        assert_eq!((p.norm_x, p.norm_y, p.in_image), (0.25, 0.75, true));
+
+        batch.text("abandoned".into(), None);
+        batch.begin();
+        batch.text("one\ntwo".into(), None);
+        batch.text(String::new(), None);
+        batch.text("three".into(), None);
+        let p = batch.complete(1, IMAGE, None).expect("multiline drop");
+        assert_eq!(p.text.as_deref(), Some("one\ntwo\nthree"));
+    }
+
+    /// A split UTF-8 character ends collection even when a smaller chunk would fit.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn truncates_text_at_utf8_boundary() {
+        let mut batch = DropBatch::default();
+        let prefix = "a".repeat(MAX_DROP_TEXT_BYTES - 6);
+        batch.text(prefix.clone(), None);
+        batch.text("界界".into(), None);
+        batch.text("x".into(), None);
+        let p = batch.complete(0, IMAGE, None).expect("bounded text drop");
+        assert_eq!(p.text, Some(format!("{prefix}\n界")));
+
+        let prefix = "a".repeat(MAX_DROP_TEXT_BYTES - 3);
+        batch.text(prefix.clone(), None);
+        batch.text("界".into(), None);
+        let p = batch.complete(0, IMAGE, None).expect("two bytes remaining");
+        assert_eq!(p.text, Some(prefix));
+    }
+
+    /// Files take precedence over text regardless of arrival order.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn files_take_precedence() {
+        let mut batch = DropBatch::default();
+        batch.text("before".into(), None);
+        batch.file("path".into(), None);
+        batch.text("after".into(), None);
+        let p = batch.complete(0, IMAGE, None).expect("mixed drop");
+        assert_eq!(p.paths, ["path"]);
+        assert_eq!(p.text, None);
+        assert!(batch.complete(0, IMAGE, None).is_none());
+    }
+
+    /// Text JSON preserves Unicode and escapes quotes, backslashes and newlines.
+    #[test]
+    fn encodes_json_text() {
+        let p = DropPayload {
+            text: Some("你好 \"\\\n".into()),
+            paths: Vec::new(),
+            ..sample()
+        };
+        assert_eq!(encode_drop_json(&p), concat!(
+            r#"{"display_index":17,"norm_x":0.25,"norm_y":0.75,"in_image":true,"#,
+            r#""text":"你好 \"\\\n"}"#,
+        ));
+    }
+
     /// An example drop containing Unicode, delimiters and control characters.
     fn sample() -> DropPayload {
         DropPayload {
@@ -318,6 +443,7 @@ mod tests {
             norm_x: 0.25,
             norm_y: 0.75,
             in_image: true,
+            text: None,
             paths: vec![r"D:\Downloads\测试.pdf".into(), "\"\u{8}\u{c}\n\r\t\0\u{10}".into()],
         }
     }
