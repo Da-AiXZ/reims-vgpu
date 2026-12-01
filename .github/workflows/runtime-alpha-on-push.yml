@@ -1,0 +1,21 @@
+name: Queue Runtime Alpha
+
+on:
+  push:
+    branches: [codex/intel-vm-suspend]
+
+permissions:
+  actions: write
+
+jobs:
+  alpha:
+    if: github.repository == 'reims-go/reims-vgpu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Queue Alpha for the pushed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run runtime-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f upstream_commit="$GITHUB_SHA" -f publish=true
