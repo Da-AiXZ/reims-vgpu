@@ -8,3 +8,4 @@ reims-util   reims-util-parallel-offline-download.patch
 metal2vulkan metal2vulkan-snapshot-replay.patch
 metal2vulkan metal2vulkan-psb-address-carry.patch
 metal2vulkan metal2vulkan-dynamic-attachment-feedback.patch
+metal2vulkan metal2vulkan-static-attachment-feedback.patch
