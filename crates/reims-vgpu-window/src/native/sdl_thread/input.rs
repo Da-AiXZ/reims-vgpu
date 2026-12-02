@@ -81,7 +81,7 @@ use crate::config::{
 };
 use crate::game::Game;
 use crate::geometry::{self, Rect};
-use crate::keys::{KeyEvent, KeyState};
+use crate::keys::{KeyEvent, KeyState, Modifiers};
 use crate::scroll::POINTS_PER_LINE;
 
 /// How soon after the window gains the keyboard a click is the one that focused it, in
@@ -180,6 +180,99 @@ fn fixed(points: f64) -> i32 {
     }
 }
 
+/// An additional release shortcut, using USB key positions like SDL's keyboard path.
+#[derive(Debug)]
+pub(crate) struct ReleaseShortcut {
+    modifiers: Modifiers,
+    keys: Vec<u16>,
+    name: String,
+}
+
+impl ReleaseShortcut {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let parts = value.split('+').map(str::trim).map(str::to_ascii_uppercase);
+        let mut modifiers = Modifiers::default();
+        let mut keys = Vec::new();
+        let mut key_names = Vec::new();
+        for part in parts {
+            let held = match part.as_str() {
+                "CTRL" => &mut modifiers.control,
+                "ALT" => &mut modifiers.option,
+                "SHIFT" => &mut modifiers.shift,
+                "WIN" | "SUPER" => &mut modifiers.command,
+                _ => {
+                    let key = Self::parse_key(&part)?;
+                    if keys.len() == 3 || keys.contains(&key) {
+                        return None;
+                    }
+                    keys.push(key);
+                    key_names.push(part);
+                    continue;
+                }
+            };
+            if std::mem::replace(held, true) {
+                return None;
+            }
+        }
+        if modifiers == Modifiers::default() || keys.is_empty() {
+            return None;
+        }
+        let mut name = String::new();
+        for (held, label) in [
+            (modifiers.control, "Ctrl+"),
+            (modifiers.option, "Alt+"),
+            (modifiers.shift, "Shift+"),
+            (
+                modifiers.command,
+                if cfg!(windows) { "Win+" } else { "Super+" },
+            ),
+        ] {
+            if held {
+                name.push_str(label);
+            }
+        }
+        name.push_str(&key_names.join("+"));
+        Some(Self {
+            modifiers,
+            keys,
+            name,
+        })
+    }
+
+    fn parse_key(key_name: &str) -> Option<u16> {
+        let key = match key_name.as_bytes() {
+            [letter @ b'A'..=b'Z'] => u16::from(*letter - b'A') + 0x04,
+            [digit @ b'1'..=b'9'] => u16::from(*digit - b'1') + 0x1e,
+            [b'0'] => 0x27,
+            _ => {
+                let number = key_name.strip_prefix('F')?.parse::<u16>().ok()?;
+                if !matches!(
+                    key_name,
+                    "F1" | "F2"
+                        | "F3"
+                        | "F4"
+                        | "F5"
+                        | "F6"
+                        | "F7"
+                        | "F8"
+                        | "F9"
+                        | "F10"
+                        | "F11"
+                        | "F12"
+                ) {
+                    return None;
+                }
+                0x3a + number - 1
+            }
+        };
+        Some(key)
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// One window's input decisions (the module doc).
 #[derive(Default)]
 pub(crate) struct Input {
@@ -187,6 +280,8 @@ pub(crate) struct Input {
     keys: KeyState,
     /// Who gets the keyboard.
     capture: Capture,
+    release_shortcut: Option<ReleaseShortcut>,
+    release_on_leave: bool,
     /// The `BUTTON_*` bits of the buttons the guest was told are down.
     buttons: u32,
     /// The pointer event last sent.
@@ -249,6 +344,30 @@ impl Input {
         Input { capture, ..self }
     }
 
+    /// Sets an additional shortcut for releasing captured input.
+    pub(crate) fn with_release_shortcut(self, release_shortcut: Option<ReleaseShortcut>) -> Input {
+        Input {
+            release_shortcut,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_release_on_leave(self, release_on_leave: bool) -> Input {
+        Input {
+            release_on_leave,
+            ..self
+        }
+    }
+
+    /// Let the host have the keyboard and pointer when the mouse leaves the window.
+    pub(crate) fn mouse_left(&mut self) -> Reaction {
+        if !self.release_on_leave || !self.is_captured() {
+            return Reaction::default();
+        }
+        self.lift_buttons();
+        self.release_capture()
+    }
+
     /// Whether the captured pointer has gone past the image's edge.
     #[cfg(test)]
     pub(crate) fn is_away(&self) -> bool {
@@ -307,13 +426,26 @@ impl Input {
     /// Where the pointer is held over `image`, the image's rectangle in the window's points: the
     /// image while captured ([`Capture::pointer_confinement`]).
     pub(crate) fn pointer_confinement(&self, image: Rect) -> Option<Rect> {
-        self.capture.pointer_confinement(image)
+        if self.release_on_leave {
+            None
+        } else {
+            self.capture.pointer_confinement(image)
+        }
     }
 
     /// What the title ends with: the release chord while captured, in the host's OS's names for
     /// its keys, and that a click captures while not ([`Capture::title_suffix`]).
-    pub(crate) fn title_suffix(&self) -> &'static str {
-        self.capture.title_suffix(HOST_OS)
+    pub(crate) fn title_suffix(&self) -> std::borrow::Cow<'_, str> {
+        if self.is_captured()
+            && let Some(shortcut) = &self.release_shortcut
+        {
+            return format!(
+                " \u{2014} input captured (press {} to release)",
+                shortcut.name
+            )
+            .into();
+        }
+        self.capture.title_suffix(HOST_OS).into()
     }
 
     /// What to send, taken.
@@ -345,7 +477,8 @@ impl Input {
             return;
         }
         if let (Some(point), Some(mode)) = (at.point, guest_mode(at)) {
-            if self.capture.is_captured()
+            if !self.release_on_leave
+                && self.capture.is_captured()
                 && let Some(motion) = self.motion.clone()
                 && let Some(hold) = self.game.begin(motion.as_ref(), point)
             {
@@ -356,7 +489,8 @@ impl Input {
                 Some(ToHost::Pointer { at, .. }) => Some(at),
                 _ => None,
             };
-            if self.capture.is_captured()
+            if !self.release_on_leave
+                && self.capture.is_captured()
                 && let Some(beyond) = self.beyond.clone()
                 && let Some(hold) =
                     self.away
@@ -551,6 +685,18 @@ impl Input {
                 self.out.push(ToHost::Key(event));
             }
             return Reaction::default();
+        }
+        if self.is_captured()
+            && let Some(shortcut) = &self.release_shortcut
+            && shortcut.keys.contains(&usage)
+            && shortcut
+                .keys
+                .iter()
+                .all(|&key| key == usage || self.keys.is_held(key))
+            && shortcut.modifiers == self.keys.held_modifiers()
+            && !repeat
+        {
+            return self.release_capture();
         }
         if let Some(event) = self.keys.key_down(usage, repeat) {
             self.out.push(ToHost::Key(event));
@@ -863,6 +1009,80 @@ mod tests {
             ]
         );
         assert_eq!(input.title_suffix(), UNCAPTURED_SUFFIX);
+    }
+
+    #[test]
+    fn custom_shortcut_releases_capture_without_forwarding_its_final_key() {
+        let mut input =
+            focused().with_release_shortcut(ReleaseShortcut::parse(" shift + ctrl + f12 "));
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((10.0, 10.0)));
+        input.button_up(BUTTON_LEFT, &at((10.0, 10.0)));
+        assert!(input.title_suffix().contains("Ctrl+Shift+F12"));
+        input.take();
+        input.key(0xE0, true, false);
+        input.key(0xE1, true, false);
+        let reaction = input.key(0x45, true, false);
+        assert!(reaction.capture_changed && !input.is_captured());
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Key(KeyEvent::down(0xE0)),
+                ToHost::Key(KeyEvent::down(0xE1)),
+                ToHost::Key(KeyEvent::up(0xE1)),
+                ToHost::Key(KeyEvent::up(0xE0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_shortcut_keeps_the_default() {
+        for value in [
+            "",
+            "F12",
+            "Ctrl+Shift",
+            "Ctrl+Ctrl+F12",
+            "Ctrl+F13",
+            "Ctrl+F01",
+        ] {
+            assert!(ReleaseShortcut::parse(value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn custom_shortcut_can_hold_two_regular_keys() {
+        let mut input = focused().with_release_shortcut(ReleaseShortcut::parse("Ctrl+A+Z"));
+        let point = at((10.0, 10.0));
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &point);
+        input.button_up(BUTTON_LEFT, &point);
+        assert!(input.title_suffix().contains("Ctrl+A+Z"));
+        assert!(!input.key(0xe0, true, false).capture_changed);
+        assert!(!input.key(0x04, true, false).capture_changed);
+        assert!(input.key(0x1d, true, false).capture_changed);
+    }
+
+    #[test]
+    fn leaving_the_window_releases_mouse_and_keyboard_when_enabled() {
+        for enabled in [false, true] {
+            let mut input = focused().with_release_on_leave(enabled);
+            let point = at((10.0, 10.0));
+            input.button_down(BUTTON_LEFT, 1_000_000_000, &point);
+            input.key(0x04, true, false);
+            assert!(input.is_captured());
+            assert_eq!(input.pointer_confinement(point.image).is_none(), enabled);
+            input.take();
+            assert_eq!(input.mouse_left().capture_changed, enabled);
+            assert_eq!(input.is_captured(), !enabled);
+            if enabled {
+                let events = input.take();
+                assert!(events.contains(&ToHost::Key(KeyEvent::up(0x04))));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, ToHost::Pointer { buttons: 0, .. }))
+                );
+                assert!(!input.mouse_left().capture_changed);
+            }
+        }
     }
 
     /// With capture off, a click in the image is sent but captures nothing, so nothing holds the
