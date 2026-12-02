@@ -83,6 +83,8 @@ pub(crate) struct Shell {
     density: f64,
     /// Its input.
     pub(crate) input: Input,
+    /// Files and coordinates supplied by SDL for the current drop.
+    drop_batch: crate::drop::DropBatch,
     /// What its OS keeps of it.
     pub(crate) os: os::State,
     /// The guest's cursor, built for SDL.
@@ -177,6 +179,7 @@ pub(crate) fn open(window: &Arc<Window>) {
             layout: Layout::default(),
             density: 1.0,
             input: opened.input,
+            drop_batch: crate::drop::DropBatch::default(),
             os: opened.state,
             cursor: CursorCache::default(),
             over_image: false,
@@ -204,6 +207,7 @@ pub(crate) fn open(window: &Arc<Window>) {
 pub(crate) fn close(id: u64) {
     let gone = with_shell(id, |shell| {
         ended(shell);
+        shell.drop_batch.reset();
         shell.closed = true;
         os::close(shell) || shell.released
     });
@@ -312,6 +316,14 @@ fn settled(before: Option<bool>, kind: u32) -> Option<bool> {
 pub(crate) fn event(event: &SDL_Event) {
     // SAFETY: every event starts with its type, and each arm reads the variant its type names.
     let kind = unsafe { event.r#type };
+    let is_drop = [
+        SDL_EVENT_DROP_BEGIN.0,
+        SDL_EVENT_DROP_POSITION.0,
+        SDL_EVENT_DROP_FILE.0,
+        SDL_EVENT_DROP_TEXT.0,
+        SDL_EVENT_DROP_COMPLETE.0,
+    ]
+    .contains(&kind);
     let sdl_id = match kind {
         k if (SDL_EVENT_WINDOW_FIRST.0..=SDL_EVENT_WINDOW_LAST.0).contains(&k) => unsafe {
             event.window.windowID.0
@@ -324,9 +336,20 @@ pub(crate) fn event(event: &SDL_Event) {
             event.button.windowID.0
         },
         k if k == SDL_EVENT_MOUSE_WHEEL.0 => unsafe { event.wheel.windowID.0 },
+        _ if is_drop => unsafe { event.drop.windowID.0 },
         _ => return,
     };
-    let Some(id) = window_of(sdl_id) else {
+    let target = if is_drop && sdl_id == 0 {
+        OPEN.with(|open| {
+            let open = open.borrow();
+            let mut live = open.iter().filter(|shell| !shell.closed);
+            let first = live.next()?;
+            live.next().is_none().then(|| first.window.id())
+        })
+    } else {
+        window_of(sdl_id)
+    };
+    let Some(id) = target else {
         return;
     };
     with_shell(id, |shell| {
@@ -388,6 +411,54 @@ impl Shell {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
+                false
+            }
+            k if k == SDL_EVENT_DROP_BEGIN.0 => {
+                self.drop_batch.begin();
+                false
+            }
+            k if k == SDL_EVENT_DROP_POSITION.0 => {
+                // SAFETY: the event type selects the drop member.
+                let (x, y) = unsafe { (event.drop.x, event.drop.y) };
+                self.drop_batch.position(f64::from(x), f64::from(y));
+                false
+            }
+            k if k == SDL_EVENT_DROP_FILE.0 => {
+                // SAFETY: the event type selects the drop member.
+                let drop = unsafe { event.drop };
+                if !drop.data.is_null() {
+                    // SAFETY: SDL3 owns this NUL-terminated path for the event's lifetime.
+                    let path = unsafe { std::ffi::CStr::from_ptr(drop.data) }
+                        .to_string_lossy()
+                        .into_owned();
+                    self.drop_batch
+                        .file(path, Some((f64::from(drop.x), f64::from(drop.y))));
+                }
+                false
+            }
+            k if k == SDL_EVENT_DROP_TEXT.0 => {
+                // SAFETY: the event type selects the drop member.
+                let drop = unsafe { event.drop };
+                if !drop.data.is_null() {
+                    // SAFETY: SDL3 owns this NUL-terminated text for the event's lifetime.
+                    let text = unsafe { std::ffi::CStr::from_ptr(drop.data) }
+                        .to_string_lossy()
+                        .into_owned();
+                    self.drop_batch
+                        .text(text, Some((f64::from(drop.x), f64::from(drop.y))));
+                }
+                false
+            }
+            k if k == SDL_EVENT_DROP_COMPLETE.0 => {
+                // SAFETY: the event type selects the drop member.
+                let drop = unsafe { event.drop };
+                if let Some(payload) = self.drop_batch.complete(
+                    self.window.port(),
+                    self.layout.image,
+                    Some((f64::from(drop.x), f64::from(drop.y))),
+                ) {
+                    crate::drop::submit(payload);
+                }
                 false
             }
             _ => os::input_event(self, kind, event),
