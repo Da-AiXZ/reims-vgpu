@@ -9,3 +9,4 @@ metal2vulkan metal2vulkan-snapshot-replay.patch
 metal2vulkan metal2vulkan-psb-address-carry.patch
 metal2vulkan metal2vulkan-dynamic-attachment-feedback.patch
 metal2vulkan metal2vulkan-static-attachment-feedback.patch
+metal2vulkan metal2vulkan-places-texture-pool.patch
