@@ -259,8 +259,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:CURRENT_ONLY -eq 'true') {
-            $remote = git ls-remote $env:UPSTREAM_URL "refs/heads/$env:UPSTREAM_BRANCH"
-            if ($LASTEXITCODE -or !$remote) { throw 'Could not resolve the runtime maintenance tip' }
+            $ref = "refs/heads/$env:UPSTREAM_BRANCH"
+            $remote = git ls-remote $env:UPSTREAM_URL $ref
+            if ($LASTEXITCODE -ne 0) { throw "Could not query the runtime maintenance ref $ref" }
+            if (!$remote) {
+              Write-Warning "Skipping Alpha publication because $ref no longer exists. The verified archives are available in the workflow artifact."
+              return
+            }
             if (($remote -split '\s+')[0] -ne '${{ needs.resolve.outputs.commit }}') {
               Write-Host 'Skipping Alpha publication for a superseded runtime commit.'
               return
