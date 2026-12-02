@@ -59,6 +59,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-zstd.ps1')
 $repoRoot   = Split-Path -Parent $PSScriptRoot
 $patchesDir = Join-Path $repoRoot 'patches'
 $CargoBin   = Join-Path $CargoHome 'bin'
@@ -97,17 +98,7 @@ function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
 }
 
-function Resolve-Zstd {
-    @(
-        (Get-Command zstd.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-        (Join-Path $Msys2 'usr\bin\zstd.exe'),
-        (Join-Path $Msys2 'clang64\bin\zstd.exe')
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-}
-
 function New-TarZst([string]$parent, [string]$name, [string]$archive) {
-    $zstd = Resolve-Zstd
-    if (-not $zstd) { throw 'zstd not found (install MSYS2 zstd or put zstd.exe on PATH)' }
     $tar = Join-Path $TempRoot "$name.tar"
     Invoke-Native 'tar.exe' @('-cf', $tar, '-C', $parent, $name)
     Invoke-Native $zstd @('-T0', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
@@ -563,6 +554,7 @@ $manifest.raw_bytes += (Get-Item -LiteralPath "$bundleDir\manifest.json").Length
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
 
 # ── 6. Archives and sums ─────────────────────────────────────
+$zstd = Resolve-Zstd -Msys2 $Msys2
 Write-Host '==> Compressing runtime'
 $runtimeArchive = Join-Path $OutDir "$bundleName.tar.zst"
 New-TarZst $stageRoot $bundleName $runtimeArchive

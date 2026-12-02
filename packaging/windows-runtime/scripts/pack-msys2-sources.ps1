@@ -33,9 +33,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-zstd.ps1')
 $localDb = Join-Path $Msys2 'var\lib\pacman\local'
 $bash    = Join-Path $Msys2 'usr\bin\bash.exe'
-$zstd    = Join-Path $Msys2 'usr\bin\zstd.exe'
+$zstd    = Resolve-Zstd -Msys2 $Msys2
 
 function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
