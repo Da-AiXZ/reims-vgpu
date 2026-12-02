@@ -1,0 +1,378 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 810b53918..986f44a70 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -858,9 +858,8 @@ pub(crate) enum Place {
+ 
+ /// The word a buffer slot's [`FieldValue::BufferAddress`] parameter holds for `address`: the
+ /// address less 2^31, as the translator's identity domains read a buffer slot's `SlotGuestBase`
+-/// (`docs/API.md`, section 5). A module adds an access's 32-bit byte offset plus 2^31 to the word,
+-/// zero-extended, which is the address plus the offset read as signed, and adds 2^31 back where it
+-/// reads the address itself.
++/// (`docs/API.md`, section 5). A module restores the address with an explicit carry and adds
++/// the access's sign-extended byte displacement.
+ pub(crate) fn address_word(address: u64) -> u64 {
+     address.wrapping_sub(1 << 31)
+ }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d5cbd7424..91c8efb77 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2308;
++pub const SEMANTICS_VERSION: u32 = 2309;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
+index 16c49e4bf..02e30c8d9 100644
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -338,21 +338,13 @@ fn prepare_access(
+     let lowering = cx.plan.families.access.slots.get(t.slot).copied().flatten();
+     let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
+     if let Some(SlotLowering::Psb { start }) = lowering {
+-        // Under the identity domains a slot whose address the binder holds to an alignment is
+-        // reached from that address as it is (its biased word), a leaf at an offset proven a
+-        // multiple of 8 or 16 accessed at that alignment up to the address's; any other from the
+-        // word below each access.
++        // Aligned slots keep their aligned leaf loads. Other slots use the word below the access.
+         let aligned = cx.plan.families.access.aligned.get(&t.slot).copied();
+         let a = if cx.plan.families.access.identity {
++            let address = super::pointer::slot_address(cx, fb, choice.slot)?;
+             match aligned {
+-                Some(held) => {
+-                    let base = super::pointer::biased_slot_address(cx, fb, choice.slot)?;
+-                    psb::prepare_direct(base, m, held)
+-                }
+-                None => {
+-                    let address = super::pointer::slot_address(cx, fb, choice.slot)?;
+-                    psb::prepare_at(fb, address, m)?
+-                }
++                Some(held) => psb::prepare_direct(address, m, held),
++                None => psb::prepare_at(fb, address, m)?,
+             }
+         } else {
+             let table = cx.push_field(fb, PushField::RootTableAddress)?;
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 47fac1863..34ce24166 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -1127,10 +1127,8 @@ fn address_field(slot: SlotRef) -> PushField {
+ }
+ 
+ /// The bias of a buffer slot's `SlotGuestBase` word under the identity domains, 2^31: the runtime
+-/// pushes the slot's address less it. An access adds its 32-bit byte offset plus the bias to the
+-/// word, zero-extended ([`psb::prepare_direct`]), which is the address plus the offset read as
+-/// signed in one 32-bit add, and every other read of the word adds the bias back
+-/// ([`pointer::slot_address`]).
++/// pushes the slot's address less it. The translator adds the bias back with carry across
++/// two words before using the address ([`pointer::slot_address`]).
+ pub(crate) const SLOT_ADDRESS_BIAS: u64 = 1 << 31;
+ 
+ /// Whether profile `p` takes the identity domains, where a pointer is a device address used
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index c2cf85d17..9cfced155 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -754,16 +754,26 @@ fn guest_base(
+     if !words {
+         return Ok(Address::U64(slot_address(cx, fb, slot)?));
+     }
+-    let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
+-    let word = wide::split(fb, v)?;
++    let word = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
++    Ok(Address::Words(slot_address_words(cx, fb, word)?))
++}
++
++/// Recover the two address words from a slot's push value. An explicit carry keeps the bias from
++/// becoming a signed 32-bit offset to a physical storage buffer access.
++fn slot_address_words(
++    cx: &EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    value: SValue,
++) -> BResult<Pair> {
++    let word = wide::split(fb, value)?;
+     if !biased(cx) {
+-        return Ok(Address::Words(word));
++        return Ok(word);
+     }
+     let bias = Pair {
+         lo: k32(fb, super::SLOT_ADDRESS_BIAS as u32)?,
+         hi: k32(fb, 0)?,
+     };
+-    Ok(Address::Words(wide::add(fb, word, bias)?))
++    wide::add(fb, word, bias)
+ }
+ 
+ /// Whether buffer slots' `SlotGuestBase` words are their Metal addresses less
+@@ -773,48 +783,24 @@ fn biased(cx: &EmitCx<'_>) -> bool {
+     cx.plan.families.access.identity && !cx.plan.families.access.replay
+ }
+ 
+-/// Buffer slot `slot`'s `SlotGuestBase` word (a `uvec2`, low word first) as a `u64` (needs
+-/// `shaderInt64`).
+-fn slot_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: SlotRef) -> BResult<SValue> {
+-    let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
+-    let u64_ = fb.module().ty(SType::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+-    fb.convert(ConvOp::Bitcast, v, u64_)
+-}
+-
+-/// Buffer slot `slot`'s Metal address, the bound buffer's `gpuAddress` plus the bind offset, as a
+-/// `u64` (needs `shaderInt64`): its `SlotGuestBase` word, plus
+-/// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS) where the word is biased ([`biased`]). What a
+-/// pointer compare, a converted or stored pointer, and an access from the word below it read.
++/// Buffer slot's Metal address, the bound buffer's device address plus the bind offset.
+ pub(super) fn slot_address(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     slot: SlotRef,
+ ) -> BResult<SValue> {
+-    let word = slot_word(cx, fb, slot)?;
+-    if !biased(cx) {
+-        return Ok(word);
+-    }
+-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
+-    fb.binary(BinOp::IAdd, word, bias)
+-}
+-
+-/// Buffer slot `slot`'s Metal address less [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS), a
+-/// `u64`: its `SlotGuestBase` word where the word is biased ([`biased`]), the base an access
+-/// reached from the slot's own address adds its biased offset to (`psb::prepare_direct`).
+-pub(super) fn biased_slot_address(
+-    cx: &mut EmitCx<'_>,
+-    fb: &mut FunctionBuilder<'_>,
+-    slot: SlotRef,
+-) -> BResult<SValue> {
+-    let word = slot_word(cx, fb, slot)?;
+-    if biased(cx) {
+-        return Ok(word);
+-    }
+-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
+-    fb.binary(BinOp::ISub, word, bias)
++    let word = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
++    let address = if biased(cx) {
++        let words = slot_address_words(cx, fb, word)?;
++        wide::join(fb, wide::wide_form(64, 1), words)?
++    } else {
++        word
++    };
++    let u64_ = fb.module().ty(SType::Int {
++        width: 64,
++        signed: false,
++    })?;
++    fb.convert(ConvOp::Bitcast, address, u64_)
+ }
+ 
+ /// The start of the 2³² bytes a pointer into plan slot `slot` whose offset range the analysis
+diff --git a/crates/metal2vulkan/src/lower/access/psb.rs b/crates/metal2vulkan/src/lower/access/psb.rs
+index 41927edb8..b09b0c354 100644
+--- a/crates/metal2vulkan/src/lower/access/psb.rs
++++ b/crates/metal2vulkan/src/lower/access/psb.rs
+@@ -42,7 +42,6 @@
+ //! below its argument's alignment, `LoweringInputs::word_bound_buffers`), and any other rounds
+ //! down to a multiple of 4.
+ 
+-use super::SLOT_ADDRESS_BIAS;
+ use crate::device::DeviceProfile;
+ use crate::memory::leaf::{k32, u32_op, Units, WordMem, WordOps};
+ use crate::spirv::builder::FunctionBuilder;
+@@ -196,19 +195,9 @@ enum Reach {
+     /// making no buffer longer than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the product is
+     /// exact, and no 64-bit shift or multiply scales an index.
+     Below,
+-    /// From a slot's own device address under the identity domains ([`prepare_direct`]), held
+-    /// as that address less [`SLOT_ADDRESS_BIAS`] (2^31): each unit at that base plus its 32-bit
+-    /// byte offset plus 2^31, modulo 2^32, zero-extended, in 64-bit integers, then one
+-    /// `OpConvertUToPtr` to the unit's block (`NonWritable` for a load of an unwritten slot).
+-    /// Every byte of a buffer lies within 2^31 bytes of each bind address in it, the runtime
+-    /// making no buffer longer than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the offset
+-    /// read as signed is in `[-2^31, 2^31)`, the biased one is that offset plus 2^31 exactly, and
+-    /// the sum is the address plus the offset. A unit index `x + c` with a constant `c` folds
+-    /// `c`'s bytes into the bias: `(x + c) * s + 2^31` is `x * s + (c * s + 2^31)` modulo 2^32.
+-    /// The bias is one 32-bit add, which a device fuses with the index's shift; the offset is
+-    /// zero-extended, which a device splits into a scalar base and a vector offset; no shift of
+-    /// the offset in 64 bits and no pointer bitcast. It holds the alignment the binder holds the
+-    /// slot's address to (`RuntimeFact::AddressAlignment`).
++    /// From an aligned slot's own device address under the identity domains. Add the 32-bit
++    /// byte displacement as a signed value in 64 bits. Each valid access is within 2 GiB of
++    /// the bind address, so the displacement fits on either side of it.
+     Direct(u32),
+ }
+ 
+@@ -235,14 +224,8 @@ pub fn prepare_at(fb: &mut FunctionBuilder<'_>, address: Value, m: Value) -> BRe
+     })
+ }
+ 
+-/// Prepare an access of a static slot at the `u32` displacement `m` from its bind offset, under
+-/// the identity domains, from `base` (a `u64`), the slot's own device address less
+-/// [`SLOT_ADDRESS_BIAS`], an address the binder holds to a multiple of `held`
+-/// (`RuntimeFact::AddressAlignment`): the access is the byte offset `m`, read as signed, from that
+-/// address, as a descriptor view's is `m` from its base ([`Reach::Direct`]). Every byte of a
+-/// buffer lies within 2^31 bytes of each bind address in it, the runtime making no buffer longer
+-/// than 2 GiB (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`), so the offset is exact whatever the slot's
+-/// window. Nothing is rounded. The check, where the access takes one, is `emit::prepare`'s.
++/// Prepare an access from the slot's own device address at displacement m. The binder holds
++/// the address to alignment held, so leaves can keep their alignment without rounding the base.
+ pub fn prepare_direct(base: Value, m: Value, held: u32) -> PsbAccess {
+     PsbAccess {
+         mem: PsbMem {
+@@ -394,15 +377,10 @@ impl PsbMem {
+                 self.place(fb, addr, ty, load)
+             }
+             Reach::Direct(_) => {
+-                let shift = bytes.trailing_zeros();
+-                let (x, c) = fb.sum_of(index).unwrap_or((index, 0));
+-                let s = k32(fb, shift)?;
+-                let at = u32_op(fb, BinOp::ShiftLeftLogical, x, s)?;
+-                let bias = (c << shift).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+-                let bias = k32(fb, bias)?;
+-                let at = u32_op(fb, BinOp::IAdd, at, bias)?;
++                let shift = k32(fb, bytes.trailing_zeros())?;
++                let at = u32_op(fb, BinOp::ShiftLeftLogical, index, shift)?;
+                 let u64_ = u64_ty(fb)?;
+-                let d = fb.convert(ConvOp::UConvert, at, u64_)?;
++                let d = fb.convert(ConvOp::SConvert, at, u64_)?;
+                 let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                 self.place(fb, addr, ty, load)
+             }
+@@ -491,12 +469,10 @@ impl PsbMem {
+                         (u32_op(fb, BinOp::BitwiseAnd, off, mask)?, 4)
+                     }
+                 };
+-                let (x, c) = fb.sum_of(off).unwrap_or((off, 0));
+-                let bias = c.wrapping_add(at).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+-                let bias = k32(fb, bias)?;
+-                let biased = u32_op(fb, BinOp::IAdd, x, bias)?;
++                let at = k32(fb, at)?;
++                let offset = u32_op(fb, BinOp::IAdd, off, at)?;
+                 let u64_ = u64_ty(fb)?;
+-                let d = fb.convert(ConvOp::UConvert, biased, u64_)?;
++                let d = fb.convert(ConvOp::SConvert, offset, u64_)?;
+                 let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                 Ok((self.place(fb, addr, pointee, load)?, align))
+             }
+diff --git a/crates/metal2vulkan/src/memory/leaf.rs b/crates/metal2vulkan/src/memory/leaf.rs
+index 180f2118a..a55e75ecc 100644
+--- a/crates/metal2vulkan/src/memory/leaf.rs
++++ b/crates/metal2vulkan/src/memory/leaf.rs
+@@ -683,14 +683,6 @@ pub fn u32_op(fb: &mut FunctionBuilder<'_>, op: BinOp, a: Value, b: Value) -> BR
+         (BinOp::IMul, Some(1), _) | (BinOp::BitwiseAnd, Some(u32::MAX), _) => Ok(b),
+         (BinOp::IMul | BinOp::BitwiseAnd, Some(0), _)
+         | (BinOp::IMul | BinOp::BitwiseAnd, _, Some(0)) => k32(fb, 0),
+-        // A sum of a value and a constant is noted, for a consumer that folds the constant
+-        // (`psb`'s biased offsets).
+-        (BinOp::IAdd, None, Some(c)) | (BinOp::IAdd, Some(c), None) => {
+-            let x = if y.is_some() { a } else { b };
+-            let r = fb.binary(op, a, b)?;
+-            fb.note_sum(r, x, c);
+-            Ok(r)
+-        }
+         _ => fb.binary(op, a, b),
+     }
+ }
+diff --git a/crates/metal2vulkan/src/spirv/builder/function.rs b/crates/metal2vulkan/src/spirv/builder/function.rs
+index 1707e1094..4d03f302a 100644
+--- a/crates/metal2vulkan/src/spirv/builder/function.rs
++++ b/crates/metal2vulkan/src/spirv/builder/function.rs
+@@ -177,16 +177,6 @@ impl<'m> FunctionBuilder<'m> {
+         self.m.lanes.get(&y).copied()
+     }
+ 
+-    /// Note that `y`, a 32-bit unsigned integer, is `x + c` modulo 2^32: `x` dominates `y`.
+-    pub fn note_sum(&mut self, y: Value, x: Value, c: u32) {
+-        self.m.sums.insert(y, (x, c));
+-    }
+-
+-    /// The value and constant `y` was noted to add.
+-    pub fn sum_of(&self, y: Value) -> Option<(Value, u32)> {
+-        self.m.sums.get(&y).copied()
+-    }
+-
+     /// Note that `y`, a 32-bit unsigned integer, is the zero extension of 16-bit integer `of`:
+     /// `of` dominates `y`.
+     pub fn note_widened16(&mut self, y: Value, of: Value) {
+diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
+index c5b252ce5..4709996e6 100644
+--- a/crates/metal2vulkan/src/spirv/builder/module.rs
++++ b/crates/metal2vulkan/src/spirv/builder/module.rs
+@@ -118,9 +118,6 @@ pub struct ModuleBuilder {
+     /// The heap bytes of [`ModuleBuilder::vector_parts`]' part lists, for
+     /// [`ModuleBuilder::footprint`].
+     pub(super) vector_part_bytes: usize,
+-    /// The value and constant each 32-bit unsigned sum of a value and a constant the lowering
+-    /// noted adds (`FunctionBuilder::note_sum`). Nothing here changes the IR.
+-    pub(super) sums: HashMap<Value, (Value, u32)>,
+     /// How each struct the builder made holds its members, and what each extract from a struct
+     /// reads (`FunctionBuilder::member_source`): every `OpCompositeConstruct` and
+     /// `OpCompositeInsert` of a struct type and every `OpCompositeExtract` from one, by result.
+@@ -334,7 +331,6 @@ impl ModuleBuilder {
+             + map_bytes(&self.inserts)
+             + map_bytes(&self.vector_parts)
+             + self.vector_part_bytes
+-            + map_bytes(&self.sums)
+             + map_bytes(&self.structs)
+             + self.struct_bytes
+             + map_bytes(&self.widened16)
+diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+index af70dfd31..05a80706a 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+@@ -286,6 +286,20 @@ fn a_buffer_kernel_reads_each_slot_at_its_pushed_device_address() {
+         assert!(a.interface.descriptors.is_empty(), "{stem}");
+         assert!(!a.interface.needs_pointer_translation, "{stem}");
+         assert_eq!(plan.push.argument_table_size, 0, "{stem}");
++        // The push value for each of these slots crosses a 32-bit word boundary when unbiassed.
++        // Restore that carry before handing the address to the memory operation.
++        let words = &a.module.words;
++        let mut at_word = 5;
++        let mut carries = 0;
++        while at_word < words.len() {
++            let header = words[at_word];
++            carries += usize::from(header & 0xffff == crate::spv::Op::IAddCarry as u32);
++            at_word += (header >> 16) as usize;
++        }
++        assert!(
++            carries >= at.len(),
++            "{stem}: expected a carry for each pushed slot"
++        );
+         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+         let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+         let mut read = Vec::new();
+@@ -349,8 +363,8 @@ fn a_buffer_kernel_reads_each_slot_at_its_pushed_device_address() {
+ 
+ /// A slot pointer used as a value under the identity domains is its Metal address, though the
+ /// runtime pushes each buffer slot's address less 2^31 (`lower::access::SLOT_ADDRESS_BIAS`): two
+-/// address compares add the bias back, and the loads beside them, one 4 bytes below its slot's
+-/// bind address, add their offsets plus the bias to the word. The two slots lie on either side of
++/// address compares restore the address, and the loads beside them add signed displacements,
++/// including one 4 bytes below its slot's bind address. The two slots lie on either side of
+ /// 2^31, so their words lie on either side of 0 and a compare of the words would answer the other
+ /// way.
+ #[test]
+diff --git a/docs/API.md b/docs/API.md
+index 726741b97..4ee8b6e7f 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1148,11 +1148,10 @@ for dependency in &pipeline.dependencies {
+ - Under the identity domains (section 1) a buffer slot's `PushField::SlotGuestBase` is its
+   address, the bound buffer's `gpuAddress` plus the bind offset (or the address of its
+   `setBytes` copy, or of the consumer's nil buffer where nothing is bound), less 2^31, modulo
+-  2^64. An access through the slot adds its 32-bit byte offset plus 2^31, modulo 2^32,
+-  zero-extended, to that word; a pointer compare, a pulled vertex fetch and an access from the
+-  word below it add the 2^31 back to read the address itself, and so does a slot pointer
+-  converted to an integer or stored, which is the slot's address plus its offset. A runtime
+-  writes the word so. A pointer loaded from memory (an argument buffer's pointer member, a `gpuAddress` the
++  2^64. The translator restores the address using separate low and high words with carry.
++  Loads and stores through the slot add a signed 32-bit byte displacement to the restored
++  64-bit address. Pointer comparisons and conversions also use the restored address. A runtime
++  writes the biased word. A pointer loaded from memory (an argument buffer's pointer member, a `gpuAddress` the
+   program stored) and a pointer made from an integer are the device address the word holds,
+   unbiased and used directly, unchecked: there is no root table, no `PushField::RootTableAddress`
+   and no search. A texture's or sampler's `SlotGuestBase` is its `gpuResourceID`, unbiased. A

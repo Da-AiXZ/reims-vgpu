@@ -6,3 +6,5 @@
 # scripts/pack-runtime.ps1 both read this file; add or retire patches here.
 reims-util   reims-util-parallel-offline-download.patch
 metal2vulkan metal2vulkan-snapshot-replay.patch
+metal2vulkan metal2vulkan-psb-address-carry.patch
+metal2vulkan metal2vulkan-dynamic-attachment-feedback.patch
