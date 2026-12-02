@@ -2,7 +2,7 @@ name: Queue Runtime Alpha
 
 on:
   push:
-    branches: [codex/intel-vm-suspend]
+    branches: [intel-vm-suspend]
 
 permissions:
   actions: write

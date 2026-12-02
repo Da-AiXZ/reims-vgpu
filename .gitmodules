@@ -1,4 +1,4 @@
 [submodule "vendor/qemu"]
 	path = vendor/qemu
 	url = https://github.com/reims-go/qemu-reims-vgpu.git
-	branch = codex/intel-vm-suspend
+	branch = intel-vm-suspend
