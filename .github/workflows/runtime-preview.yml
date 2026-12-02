@@ -31,7 +31,7 @@ permissions:
 
 env:
   UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
-  UPSTREAM_BRANCH: codex/intel-vm-suspend
+  UPSTREAM_BRANCH: intel-vm-suspend
 
 jobs:
   resolve:
