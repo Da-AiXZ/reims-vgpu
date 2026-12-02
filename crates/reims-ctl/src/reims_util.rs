@@ -1,4 +1,4 @@
-//! reims-util (<https://github.com/steelbrain/reims-util>) makes what a new x86-64 VM boots from:
+//! reims-util (<https://github.com/reims-go/reims-util>) makes what a new x86-64 VM boots from:
 //! an OpenCore image, with OVMF's code and variables beside it, and a macOS installer, downloaded
 //! from Apple and checked against Apple's chunklists. It also makes an existing VM a new OpenCore
 //! image presenting the same Mac (opencore.rs). For a VM on reims-vgpu's own device, an image
@@ -43,9 +43,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const REPO: &str = "https://github.com/steelbrain/reims-util";
+pub const REPO: &str = "https://github.com/reims-go/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "7867384c0ab703b4c6aae36cbbb1a35fcffc8321";
+pub const REV: &str = "573d4a5ffacfc31430ff7372727fce287fef89e1";
 
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
