@@ -1272,6 +1272,8 @@ reims-ctl and reims-util would build for MSVC, which links only with Visual
 Studio's `link.exe`. QEMU's `usb-redir` device connects a guest USB port
 to a chardev speaking the usbredir protocol. The Windows build gets the
 parser from MSYS2's `mingw-w64-clang-x86_64-usbredir` package.
+To check a wired iPad Air M3 in a running guest, see the
+[Windows USB enumeration helper](windows-ipad-air-m3.md).
 
 With `REIMS_INSTALL_SKIP_HOST_CHECKS=1` in its environment, install.ps1
 skips the hypervisor platform's step, its check and its turning on, and
