@@ -9,9 +9,10 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from attach import Guest, bridge
+from attach import bridge, main
 
 
 class Fixture:
@@ -68,7 +69,16 @@ def check(qemu, firmware, relay, env, accelerator):
                     if process.poll() is not None or monotonic() >= deadline:
                         raise RuntimeError("The synthetic guest did not open its QMP socket")
                     sleep(0.1)
-                guest = Guest(root, socket_path, relay)
+                selected = []
+
+                def accept_guest(guest, _directory):
+                    selected.append(guest)
+                    return True
+
+                with patch("attach.run", side_effect=accept_guest):
+                    if main(["--vm-dir", str(root), "--driver-dir", str(root), "--relay", str(relay)]) != 0:
+                        raise RuntimeError("The helper could not open the running guest's QMP path")
+                guest = selected[0]
                 with guest.monitor() as qmp:
                     qmp.call("cont")
 

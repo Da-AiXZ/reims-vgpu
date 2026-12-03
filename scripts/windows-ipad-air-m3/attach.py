@@ -250,16 +250,17 @@ def run(guest, directory):
     return proof
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vm-dir", required=True, type=Path, help="Directory containing qemu.pid")
     parser.add_argument("--qmp", type=Path, help="QMP socket path, if outside the VM directory")
     parser.add_argument("--relay", type=Path, default=Path(__file__).with_name("qmp-relay.exe"))
     parser.add_argument("--driver-dir", required=True, type=Path, help="Verified libusb-win32 bin/amd64 directory")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         directory = args.vm_dir.resolve(strict=True)
-        qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").resolve(strict=True)
+        # Windows AF_UNIX sockets are reparse points that pathlib cannot resolve.
+        qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").absolute()
         guest = Guest(directory, qmp_path, args.relay.resolve(strict=True))
         proof = run(guest, args.driver_dir.resolve(strict=True))
     except (OSError, ValueError, RuntimeError) as exc:
