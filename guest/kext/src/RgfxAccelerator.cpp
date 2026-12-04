@@ -551,9 +551,7 @@ bool RgfxAccelerator::start(IOService *provider)
 			setProperty("VRAM,totalMB", memory.vramMB, 32);
 		}
 	}
-	// The GPU's name, as a Mac's GPU states it (RgfxDeviceName.hpp): `model` on the PCI device,
-	// which System Information shows as its Chipset Model. On an arm64 guest a host that gave no
-	// name has none stated.
+	// The host GPU's name as the PCI `model` that System Information shows as its Chipset Model.
 	{
 		uint8_t model[kRgfxDeviceModelMax];
 		const size_t length = readDeviceModel(model);
