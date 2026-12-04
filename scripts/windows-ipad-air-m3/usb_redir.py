@@ -77,9 +77,15 @@ class Session:
         owners = bytearray([255] * 32)
         intervals = bytearray(32)
         sizes = [0] * 32
+        control_size = self.device.descriptor[7]
+        if self.device.speed == 3:  # usbredir SuperSpeed
+            # USB 3 encodes bMaxPacketSize0 as an exponent. usbredir sends bytes.
+            if control_size != 9:
+                raise ValueError("invalid SuperSpeed control endpoint size")
+            control_size = 1 << control_size
         for slot in (0, 16):
             kinds[slot] = 0
-            sizes[slot] = self.device.descriptor[7]
+            sizes[slot] = control_size
         for address, kind, interval, interface, size in endpoints:
             slot = (address & 15) + (16 if address & 0x80 else 0)
             kinds[slot], intervals[slot], owners[slot], sizes[slot] = kind, interval, interface, size
@@ -233,9 +239,9 @@ class Session:
                     except OSError:
                         self.closed.set()
         thread = Thread(target=read, name=f"iPad interrupt {address:02x}")
-        self.interrupts[address] = stop, thread
         self.send(Op.INTERRUPT_STATUS, seq, bytes((0, address)))
         thread.start()
+        self.interrupts[address] = stop, thread
 
     def cancel_all(self):
         with self.lock:

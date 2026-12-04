@@ -212,7 +212,9 @@ def bridge(guest, device, present):
                     try:
                         raise errors.get_nowait()
                     except Empty:
-                        raise TimeoutError("The iPad did not attach to the guest USB bus") from None
+                        # A guest descriptor read can already have triggered USB re-enumeration.
+                        if not device.descriptor_read:
+                            raise TimeoutError("The iPad did not attach to the guest USB bus") from None
 
             deadline = monotonic() + 65
             while monotonic() < deadline and exporter.is_alive():

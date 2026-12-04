@@ -7,6 +7,7 @@ import struct
 import sys
 import threading
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -59,6 +60,44 @@ class Tablet:
             self.cancelled.set()
             return b""
         return len(data)
+
+
+class ControlEndpointSizeTest(unittest.TestCase):
+    def test_usbredir_advertises_control_endpoint_size_in_bytes(self):
+        from usb_redir import Session
+
+        for speed, descriptor_size, expected_size in ((2, 64, 64), (3, 9, 512)):
+            with self.subTest(speed=speed):
+                tablet = Tablet()
+                tablet.speed = speed
+                descriptor = bytearray(tablet.descriptor)
+                descriptor[7] = descriptor_size
+                tablet.descriptor = bytes(descriptor)
+                peer = Mock()
+                Session(peer, tablet).topology()
+                message = peer.sendall.call_args_list[0].args[0]
+                sizes = struct.unpack_from("<32H", message, HEADER.size + 96)
+                self.assertEqual((sizes[0], sizes[16]), (expected_size, expected_size))
+
+
+class InterruptCleanupTest(unittest.TestCase):
+    def test_disconnect_during_interrupt_ack_still_closes_workers(self):
+        from usb_redir import Op, Session
+
+        tablet = Tablet()
+        tablet.layout = lambda: ([(2, 2, 13, 0)], [(0x81, 3, 1, 2, 64)])
+        peer = Mock()
+        peer.sendall.side_effect = ConnectionError("guest disconnected")
+        session = Session(peer, tablet)
+        worker = Mock()
+        session.workers[1] = worker
+
+        with self.assertRaises(ConnectionError):
+            session.interrupt(Op.START_INTERRUPT, 1, 0x81)
+        session.close()
+
+        self.assertFalse(session.interrupts)
+        worker.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
 
 
 class RedirectionTest(unittest.TestCase):
