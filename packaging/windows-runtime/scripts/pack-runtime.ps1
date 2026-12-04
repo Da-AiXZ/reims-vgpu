@@ -59,6 +59,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'runtime-zstd.ps1')
 $repoRoot   = Split-Path -Parent $PSScriptRoot
 $patchesDir = Join-Path $repoRoot 'patches'
 $CargoBin   = Join-Path $CargoHome 'bin'
@@ -97,17 +98,7 @@ function Write-Utf8([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
 }
 
-function Resolve-Zstd {
-    @(
-        (Get-Command zstd.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-        (Join-Path $Msys2 'usr\bin\zstd.exe'),
-        (Join-Path $Msys2 'clang64\bin\zstd.exe')
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-}
-
 function New-TarZst([string]$parent, [string]$name, [string]$archive) {
-    $zstd = Resolve-Zstd
-    if (-not $zstd) { throw 'zstd not found (install MSYS2 zstd or put zstd.exe on PATH)' }
     $tar = Join-Path $TempRoot "$name.tar"
     Invoke-Native 'tar.exe' @('-cf', $tar, '-C', $parent, $name)
     Invoke-Native $zstd @('-T0', "-$ZstdLevel", '-q', '-f', $tar, '-o', $archive)
@@ -147,10 +138,9 @@ if (Test-Path -LiteralPath $runtimeFeatures) {
     $capabilities = @((Get-Content -Raw -LiteralPath $runtimeFeatures | ConvertFrom-Json).capabilities)
 }
 
-# reims-util's pinned commit is a constant in reims-ctl (crates/reims-ctl/src/reims_util.rs, REV).
-$utilSrc = Get-Content -Raw -LiteralPath (Join-Path $ReimsRepo 'crates\reims-ctl\src\reims_util.rs')
-if ($utilSrc -notmatch 'pub const REV: &str = "([0-9a-f]{40})"') { throw 'reims-util REV not found in reims_util.rs' }
-$utilCommit = $Matches[1]
+$pins = & (Join-Path $PSScriptRoot 'read-runtime-dependencies.ps1') -RuntimeRepo $ReimsRepo
+$utilCommit = $pins.Util.Rev
+$m2vCommit = $pins.Metal.Rev
 $checkouts = Join-Path $CargoHome 'git\checkouts'
 $utilTree = if ($UtilRepo) {
     (Resolve-Path -LiteralPath $UtilRepo).Path
@@ -163,15 +153,6 @@ if (-not $utilTree) { throw "reims-util source at $utilCommit not found" }
 $actualUtil = git -C $utilTree rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $actualUtil -ne $utilCommit) { throw "reims-util checkout must be at $utilCommit" }
 
-# metal2vulkan's pinned commit (workspace Cargo.toml, falling back to Cargo.lock).
-$cargoToml = Get-Content -Raw -LiteralPath (Join-Path $ReimsRepo 'Cargo.toml')
-if ($cargoToml -match 'metal2vulkan\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"') {
-    $m2vCommit = $Matches[1]
-} else {
-    $lock = Get-Content -Raw -LiteralPath (Join-Path $ReimsRepo 'Cargo.lock')
-    if ($lock -notmatch 'metal2vulkan\?rev=([0-9a-f]{40})') { throw 'metal2vulkan rev not found in Cargo.toml or Cargo.lock' }
-    $m2vCommit = $Matches[1]
-}
 $m2vTree = if ($Metal2VulkanRepo) {
     (Resolve-Path -LiteralPath $Metal2VulkanRepo).Path
 } else {
@@ -462,7 +443,9 @@ foreach ($extra in @(
 }
 
 New-Item -ItemType Directory -Force -Path "$srcDir\patches" | Out-Null
-Copy-Item -Path "$bundleDir\patches\*" -Destination "$srcDir\patches\"
+foreach ($ps in $patchSpecs) {
+    Copy-Item -LiteralPath (Join-Path "$bundleDir\patches" $ps.Name) -Destination "$srcDir\patches\"
+}
 Copy-Item -LiteralPath "$bundleDir\MSYS2-PACKAGES.txt" -Destination "$srcDir\MSYS2-PACKAGES.txt"
 Copy-Item -LiteralPath "$bundleDir\NOTICE.md" -Destination "$srcDir\NOTICE.md"
 $m2vBuildSteps = if ($byTarget.Contains('metal2vulkan')) {
@@ -475,7 +458,7 @@ and point Cargo at the patched checkout via ```$CARGO_HOME/config.toml``:
 
 $m2vApply
     cat >> "`${CARGO_HOME:-`$HOME/.cargo}/config.toml" <<EOF
-    [patch."https://github.com/steelbrain/metal2vulkan"]
+    [patch."$($pins.Metal.Url)"]
     metal2vulkan = { path = "`$(cygpath -m "`$(pwd)/$m2vDir")/crates/metal2vulkan" }
     metal2vulkan-runtime = { path = "`$(cygpath -m "`$(pwd)/$m2vDir")/crates/metal2vulkan-runtime" }
     EOF
@@ -498,6 +481,14 @@ $utilApply
 
 "@
 }
+$applyRuntimePatches = @(
+    foreach ($ps in $patchSpecs) {
+        switch ($ps.Target) {
+            'reims-vgpu' { "    git -C reims-vgpu-$commit apply ../patches/$($ps.Name)" }
+            'vendor/qemu' { "    git -C reims-vgpu-$commit/vendor/qemu apply ../../../patches/$($ps.Name)" }
+        }
+    }
+)
 Write-Utf8 "$srcDir\README.md" @"
 # Source for $bundleName
 
@@ -507,21 +498,18 @@ Corresponding source for the binaries in ``$bundleName.tar.zst``.
 | :-- | :-- | :-- |
 | ``reims-vgpu-$commit/`` | $reimsSource | ``$fullCommit`` |
 | ``reims-vgpu-$commit/vendor/qemu/`` | $qemuSource | ``$qemuCommit`` |
-| ``reims-util-$($utilCommit.Substring(0, 7))/`` | https://github.com/steelbrain/reims-util | ``$utilCommit`` |
-| ``metal2vulkan-$($m2vCommit.Substring(0, 7))/`` | https://github.com/steelbrain/metal2vulkan | ``$m2vCommit`` |
+| ``reims-util-$($utilCommit.Substring(0, 7))/`` | $($pins.Util.Url) | ``$utilCommit`` |
+| ``metal2vulkan-$($m2vCommit.Substring(0, 7))/`` | $($pins.Metal.Url) | ``$m2vCommit`` |
 
-The archive exports the commits above. Apply the patches in ``patches/``
-before compiling:
+$(
+    if ($applyRuntimePatches) {
+        "Apply the runtime patches from the archive root.`n`n" + ($applyRuntimePatches -join "`n")
+    }
+)
 
-    cd reims-vgpu-$commit
-$((($patchSpecs | Where-Object { $_.Target -eq 'reims-vgpu' } | ForEach-Object { "    git apply ../patches/$($_.Name)" }) -join "`n"))
-    cd vendor/qemu
-$((($patchSpecs | Where-Object { $_.Target -eq 'vendor/qemu' } | ForEach-Object { "    git apply ../../../patches/$($_.Name)" }) -join "`n"))
-
-(``patch -p1`` works too.)
 $m2vBuildSteps
-Then build as upstream documents (``scripts/install-ctl.sh``
-in an MSYS2 CLANG64 shell). The DLLs in ``qemu/bin`` come from the MSYS2
+From ``reims-vgpu-$commit/``, run ``scripts/install-ctl.sh``
+in an MSYS2 CLANG64 shell. The DLLs in ``qemu/bin`` come from the MSYS2
 packages listed in ``MSYS2-PACKAGES.txt``, with links to their sources.
 $utilBuildSteps
 "@
@@ -541,7 +529,9 @@ $manifest = [ordered]@{
     full_commit        = $fullCommit
     vendor_qemu_repo   = $qemuSource
     vendor_qemu_commit = $qemuCommit
+    util_repo          = $pins.Util.Url
     util_commit        = $utilCommit
+    metal2vulkan_repo   = $pins.Metal.Url
     metal2vulkan_commit = $m2vCommit
     patches            = $patchEntries
     capabilities       = $capabilities
@@ -563,6 +553,7 @@ $manifest.raw_bytes += (Get-Item -LiteralPath "$bundleDir\manifest.json").Length
 Write-Utf8 "$bundleDir\manifest.json" ($manifest | ConvertTo-Json -Depth 5)
 
 # ── 6. Archives and sums ─────────────────────────────────────
+$zstd = Resolve-Zstd -Msys2 $Msys2
 Write-Host '==> Compressing runtime'
 $runtimeArchive = Join-Path $OutDir "$bundleName.tar.zst"
 New-TarZst $stageRoot $bundleName $runtimeArchive

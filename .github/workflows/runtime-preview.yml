@@ -31,7 +31,7 @@ permissions:
 
 env:
   UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
-  UPSTREAM_BRANCH: codex/intel-vm-suspend
+  UPSTREAM_BRANCH: intel-vm-suspend
 
 jobs:
   resolve:
@@ -128,31 +128,22 @@ jobs:
           git -C $work submodule update --init --depth 1 vendor/qemu
           if ($LASTEXITCODE) { git -C $work submodule update --init vendor/qemu }
           if ($LASTEXITCODE) { throw 'vendor/qemu submodule failed' }
-          $utilRepo = Join-Path $env:RUNNER_TEMP 'reims-util'
-          $utilPin = Get-Content -Raw -LiteralPath (Join-Path $work 'crates/reims-ctl/src/reims_util.rs')
-          if ($utilPin -notmatch 'pub const REV: &str = "([0-9a-f]{40})"') { throw 'reims-util REV not found' }
-          $utilRev = $Matches[1]
-          git init -q $utilRepo
-          if ($LASTEXITCODE) { throw 'reims-util init failed' }
-          git -C $utilRepo fetch -q --depth 1 https://github.com/steelbrain/reims-util.git $utilRev
-          if ($LASTEXITCODE) { throw 'reims-util fetch failed' }
-          git -C $utilRepo checkout -q --detach FETCH_HEAD
-          if ($LASTEXITCODE) { throw 'reims-util checkout failed' }
-          $m2vRepo = Join-Path $env:RUNNER_TEMP 'metal2vulkan'
-          $cargoToml = Get-Content -Raw -LiteralPath (Join-Path $work 'Cargo.toml')
-          if ($cargoToml -match 'metal2vulkan\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"') {
-            $m2vRev = $Matches[1]
-          } else {
-            $lockTxt = Get-Content -Raw -LiteralPath (Join-Path $work 'Cargo.lock')
-            if ($lockTxt -notmatch 'metal2vulkan\?rev=([0-9a-f]{40})') { throw 'metal2vulkan rev not found in Cargo.toml or Cargo.lock' }
-            $m2vRev = $Matches[1]
+          $pins = & ./packaging/windows-runtime/scripts/read-runtime-dependencies.ps1 -RuntimeRepo $work
+          function Get-DependencyCheckout($pin, [string]$path) {
+            git init -q $path
+            if ($LASTEXITCODE) { throw "Could not initialize $path" }
+            git -C $path remote add origin $pin.Url
+            if ($LASTEXITCODE) { throw "Could not add origin for $path" }
+            git -C $path fetch -q --depth 1 origin $pin.Rev
+            if ($LASTEXITCODE) { throw "Could not fetch $($pin.Url)@$($pin.Rev)" }
+            git -C $path checkout -q --detach $pin.Rev
+            if ($LASTEXITCODE) { throw "Could not check out $($pin.Url)@$($pin.Rev)" }
+            Write-Host "Using $($pin.Url)@$($pin.Rev)"
           }
-          git init -q $m2vRepo
-          if ($LASTEXITCODE) { throw 'metal2vulkan init failed' }
-          git -C $m2vRepo fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git $m2vRev
-          if ($LASTEXITCODE) { throw 'metal2vulkan fetch failed' }
-          git -C $m2vRepo checkout -q --detach FETCH_HEAD
-          if ($LASTEXITCODE) { throw 'metal2vulkan checkout failed' }
+          $utilRepo = Join-Path $env:RUNNER_TEMP 'reims-util'
+          $m2vRepo = Join-Path $env:RUNNER_TEMP 'metal2vulkan'
+          Get-DependencyCheckout $pins.Util $utilRepo
+          Get-DependencyCheckout $pins.Metal $m2vRepo
           $short = (git -C $work rev-parse --short=7 HEAD).Trim()
 
           # Applies what applies, skips what upstream already has, stops on a
@@ -170,13 +161,17 @@ jobs:
           }
           if (-not $ok) { throw 'patch queue does not apply' }
           $cargoHome = Join-Path $env:RUNNER_TEMP 'cargo'
-          $m2vFwd = $m2vRepo.Replace('\', '/')
-          $cargoCfg = @"
-          [patch."https://github.com/steelbrain/metal2vulkan"]
+          $m2vChanges = git -C $m2vRepo status --porcelain
+          if ($LASTEXITCODE) { throw 'Could not read metal2vulkan checkout status' }
+          if ($m2vChanges) {
+            $m2vFwd = $m2vRepo.Replace('\', '/')
+            $cargoCfg = @"
+          [patch."$($pins.Metal.Url)"]
           metal2vulkan = { path = "$m2vFwd/crates/metal2vulkan" }
           metal2vulkan-runtime = { path = "$m2vFwd/crates/metal2vulkan-runtime" }
-          "@ -replace '(?m)^          ', ''
-          [IO.File]::WriteAllText((Join-Path $cargoHome 'config.toml'), ($cargoCfg.Replace("`r`n", "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          "@
+            [IO.File]::WriteAllText((Join-Path $cargoHome 'config.toml'), ($cargoCfg.Replace("`r`n", "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          }
           "REIMS_UTIL_DIR=$utilRepo" >> $env:GITHUB_ENV
           "METAL2VULKAN_DIR=$m2vRepo" >> $env:GITHUB_ENV
           "SHORT_COMMIT=$short" >> $env:GITHUB_ENV
@@ -259,8 +254,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:CURRENT_ONLY -eq 'true') {
-            $remote = git ls-remote $env:UPSTREAM_URL "refs/heads/$env:UPSTREAM_BRANCH"
-            if ($LASTEXITCODE -or !$remote) { throw 'Could not resolve the runtime maintenance tip' }
+            $ref = "refs/heads/$env:UPSTREAM_BRANCH"
+            $remote = git ls-remote $env:UPSTREAM_URL $ref
+            if ($LASTEXITCODE -ne 0) { throw "Could not query the runtime maintenance ref $ref" }
+            if (!$remote) {
+              Write-Warning "Skipping Alpha publication because $ref no longer exists. The verified archives are available in the workflow artifact."
+              return
+            }
             if (($remote -split '\s+')[0] -ne '${{ needs.resolve.outputs.commit }}') {
               Write-Host 'Skipping Alpha publication for a superseded runtime commit.'
               return
