@@ -14,6 +14,9 @@
 //!   no window ever captures the keyboard or the pointer ([`crate::capture`]). `1`, `true`,
 //!   `yes` or `on` turns it on. Default: [`CAPTURE_DEFAULT`]. reims-ctl sets it from a VM's
 //!   settings.
+//! - `REIMS_VGPU_WINDOW_RELEASE_KEYS`: an additional SDL window capture release shortcut,
+//!   such as `Ctrl+Shift+F12`. Reims-Go's capture shortcut plugin can supply it through its
+//!   own namespace. The original release chord remains available.
 
 use std::sync::OnceLock;
 
@@ -25,6 +28,11 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
 pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 /// The capture switch's variable.
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
+/// The extra release shortcut for Windows and Linux SDL windows.
+pub const RELEASE_KEYS_VAR: &str = "REIMS_VGPU_WINDOW_RELEASE_KEYS";
+/// The same shortcut supplied through the Reims-Go capture shortcut plugin.
+const PLUGIN_RELEASE_KEYS_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS";
+const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE";
 
 /// Whether a click into the image captures input where the capture switch is unset.
 pub const CAPTURE_DEFAULT: bool = true;
@@ -40,6 +48,10 @@ pub struct Settings {
     pub window_impl: WindowImpl,
     /// Whether a click into the image captures input; off, nothing ever does.
     pub capture: bool,
+    /// Additional shortcut text for the SDL window.
+    pub release_keys: Option<String>,
+    /// Let the mouse leave the SDL window and release input when it does.
+    pub release_on_leave: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +61,8 @@ impl Default for Settings {
             screens: Vec::new(),
             window_impl: WindowImpl::AppKit,
             capture: CAPTURE_DEFAULT,
+            release_keys: None,
+            release_on_leave: false,
         }
     }
 }
@@ -126,6 +140,10 @@ pub fn settings() -> &'static Settings {
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
+            release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
+            release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR)
+                .as_deref()
+                .is_some_and(parse_switch),
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })

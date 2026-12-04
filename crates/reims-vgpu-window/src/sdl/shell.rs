@@ -388,7 +388,11 @@ impl Shell {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
-                false
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                let released = k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 && self.input.mouse_left();
+                #[cfg(target_os = "macos")]
+                let released = false;
+                released
             }
             _ => os::input_event(self, kind, event),
         };

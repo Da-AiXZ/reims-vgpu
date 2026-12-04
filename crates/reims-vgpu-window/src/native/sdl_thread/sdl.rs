@@ -113,6 +113,10 @@ impl Input {
         self.0.focus_lost().capture_changed
     }
 
+    pub(crate) fn mouse_left(&mut self) -> bool {
+        self.0.mouse_left().capture_changed
+    }
+
     /// Whether input, the keyboard and the pointer, is captured.
     pub(crate) fn is_captured(&self) -> bool {
         self.0.is_captured()
@@ -124,7 +128,7 @@ impl Input {
     }
 
     /// What the title ends with in the current capture state.
-    pub(crate) fn title_suffix(&self) -> &'static str {
+    pub(crate) fn title_suffix(&self) -> std::borrow::Cow<'_, str> {
         self.0.title_suffix()
     }
 
@@ -211,6 +215,25 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
         display.0
     );
     let callbacks = window.callbacks();
+    let settings = crate::env::settings();
+    let release_shortcut = settings
+        .release_keys
+        .as_deref()
+        .and_then(input::ReleaseShortcut::parse);
+    if settings
+        .release_keys
+        .as_deref()
+        .is_some_and(|keys| !keys.trim().is_empty())
+        && release_shortcut.is_none()
+    {
+        log::warn!(target: "reims_vgpu_window", "invalid input release shortcut; using the default");
+    }
+    log::info!(target: "reims_vgpu_window",
+        "input settings: capture={}, release shortcut={}, release on mouse leave={}",
+        settings.capture,
+        release_shortcut.as_ref().map_or("default", input::ReleaseShortcut::name),
+        settings.release_on_leave,
+    );
     Some(Opened {
         sdl,
         asked: size,
@@ -221,7 +244,9 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
                     .and_then(|callbacks| callbacks.beyond.clone()),
                 callbacks.and_then(|callbacks| callbacks.motion),
             )
-            .with_capture(Capture::with_setting(crate::env::settings().capture)),
+            .with_capture(Capture::with_setting(settings.capture))
+            .with_release_shortcut(release_shortcut)
+            .with_release_on_leave(settings.release_on_leave),
         ),
         state: State {
             display,
