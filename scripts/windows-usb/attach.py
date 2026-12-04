@@ -1,9 +1,11 @@
-"""Enumerate an iPad Air M3 in a running Windows Reims guest."""
+"""Connect a selected Windows USB device to a running Reims guest."""
 import argparse
 from contextlib import closing, contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 from queue import Empty, Queue
+import re
 from secrets import token_hex
 import socket
 import struct
@@ -12,9 +14,9 @@ import sys
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from driver_pipe import driver_session, peer_is_qemu
-from usb_device import IPAD, REVISION, Ipad, backend_from
-from usb_hub import Hub
+from driver_pipe import driver_session, list_devices, peer_is_qemu
+from usb_device import UsbDevice, backend_from
+from usb_hub import Hub, forwardable_configurations
 import usb_redir
 
 
@@ -77,39 +79,71 @@ class Guest:
                 process.stdin.close()
 
 
-class MeasuredIpad(Ipad):
-    def __init__(self, backend, info, superspeed):
-        super().__init__(backend, info)
+class MeasuredUsbDevice(UsbDevice):
+    def __init__(self, backend, info, configurations, superspeed):
+        super().__init__(backend, info, configurations)
         self.speed = 3 if superspeed else self.speed
         self.descriptor_read = False
         self.mode_request_seen = False
 
     def control(self, setup, data):
         kind, request, value, index, _ = setup
-        if (kind, request) == (0xC0, 0x52) and not self.mode_request_seen:
+        if self.identity[0] == 0x05AC and (kind, request) == (0xC0, 0x52) and not self.mode_request_seen:
             self.mode_request_seen = True
             print(f"The guest requested Apple USB mode {index}.", flush=True)
         reply = super().control(setup, data)
         if (kind, request, value) == (0x80, 6, 0x0100) and len(reply) >= 18:
-            if struct.unpack_from("<HHH", reply, 8) == (*IPAD, REVISION) and not self.descriptor_read:
+            if struct.unpack_from("<HHH", reply, 8) == self.identity and not self.descriptor_read:
                 self.descriptor_read = True
-                print("The guest read the iPad Air M3 USB device descriptor.", flush=True)
+                print("The guest read the USB device descriptor.", flush=True)
         return reply
 
 
-def air_m3(info):
-    return (info is not None and info.ids == IPAD
-            and struct.unpack_from("<H", info.descriptor, 12)[0] == REVISION)
+def device_key(device):
+    return sha256(device["id"].upper().encode("ascii")).hexdigest()[:12]
 
 
-def initial_configuration(hub):
+def hardware_identity(device):
+    match = re.fullmatch(r"USB\\VID_([0-9a-f]{4})&PID_([0-9a-f]{4})&REV_([0-9a-f]{4})",
+                         device["hardware_id"], re.IGNORECASE)
+    if match is None:
+        raise ValueError("Windows did not provide the USB vendor, product and revision")
+    return tuple(int(value, 16) for value in match.groups())
+
+
+def print_devices(devices):
+    if not devices:
+        print("No USB composite devices are available to select.")
+    for device in devices:
+        vendor, product, _ = hardware_identity(device)
+        name = "".join(char for char in device["name"] if char.isprintable())[:80]
+        print(f'{device_key(device)}  {vendor:04x}:{product:04x}  {name} (USB port {device["hub_port"]})')
+
+
+def choose_device(devices, selector):
+    if selector:
+        matching = [device for device in devices if device_key(device) == selector.lower()]
+        if len(matching) != 1:
+            raise ValueError("USB selection is invalid or ambiguous. Refresh with --list.")
+        return matching[0]
+    if len(devices) == 1:
+        return devices[0]
+    print_devices(devices)
+    raise ValueError("Use --list and pass the selected device key with --device.")
+
+
+def confirm_selection(device, selected):
+    return (selected["instance_id"].upper() == device["id"].upper()
+            and selected["hub_instance"].upper() == device["hub_instance"].upper()
+            and selected["hub_port"] == device["hub_port"]
+            and hardware_identity(selected) == hardware_identity(device))
+
+
+def read_configuration(hub, identity):
     info = hub.connection()
-    if not air_m3(info) or (info.config, info.count) != (1, 4):
-        raise ValueError("Expected one iPad Air M3 in its initial USB configuration")
-    values = {hub.configuration(index)[5] for index in range(info.count)}
-    if len(values) != info.count or info.config not in values:
-        raise ValueError("The iPad USB configuration descriptors are inconsistent")
-    return info
+    if info is None or info.identity != identity:
+        raise ValueError("The selected USB device is no longer at its original port")
+    return info, forwardable_configurations(hub, info)
 
 
 def superspeed_for_session(hub):
@@ -123,7 +157,7 @@ def superspeed_for_session(hub):
 def still_connected(hub, initial, guest):
     try:
         current = hub.connection()
-        return (air_m3(current) and current.address == initial.address
+        return (current is not None and current.identity == initial.identity and current.address == initial.address
                 and guest.current_pid() == guest.pid)
     except (OSError, ValueError):
         return False
@@ -134,7 +168,7 @@ def export_device(listener, guest, device, done, present):
     deadline = monotonic() + 25
     while not done.is_set() and present():
         if monotonic() >= deadline:
-            raise TimeoutError("QEMU did not connect to the iPad forwarder")
+            raise TimeoutError("QEMU did not connect to the USB forwarder")
         try:
             peer, _ = listener.accept()
         except TimeoutError:
@@ -172,7 +206,7 @@ def remove_guest_device(guest, device_id, chardev):
             deadline = monotonic() + 5
             while device_exists():
                 if monotonic() >= deadline:
-                    raise RuntimeError("QEMU did not remove the iPad device")
+                    raise RuntimeError("QEMU did not remove the USB device")
                 sleep(0.1)
         if any(item["label"] == chardev for item in qmp.call("query-chardev")):
             qmp.call("chardev-remove", id=chardev)
@@ -180,7 +214,7 @@ def remove_guest_device(guest, device_id, chardev):
 
 def bridge(guest, device, present):
     suffix = token_hex(6)
-    device_id, chardev = f"ipad-{suffix}", f"ipad-char-{suffix}"
+    device_id, chardev = f"usb-{suffix}", f"usb-char-{suffix}"
     done, errors = Event(), Queue()
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -205,7 +239,7 @@ def bridge(guest, device, present):
                 deadline = monotonic() + 12
                 while monotonic() < deadline and exporter.is_alive():
                     if qmp.call("qom-get", path=f"/machine/peripheral/{device_id}", property="attached") is True:
-                        print("iPad attached to the guest USB bus.", flush=True)
+                        print("The device attached to the guest USB bus.", flush=True)
                         break
                     sleep(0.15)
                 else:
@@ -214,7 +248,7 @@ def bridge(guest, device, present):
                     except Empty:
                         # A guest descriptor read can already have triggered USB re-enumeration.
                         if not device.descriptor_read:
-                            raise TimeoutError("The iPad did not attach to the guest USB bus") from None
+                            raise TimeoutError("The USB device did not attach to the guest USB bus") from None
 
             deadline = monotonic() + 65
             while monotonic() < deadline and exporter.is_alive():
@@ -228,47 +262,60 @@ def bridge(guest, device, present):
                 exporter.join()
 
 
-def run(guest, directory):
+def run(guest, directory, device):
     with guest.monitor() as qmp:
         models = qmp.call("device-list-properties", typename="usb-redir")
         if not any(item["name"] == "chardev" for item in models):
             raise RuntimeError("The guest QEMU does not support usb-redir")
         qmp.call("qom-list", path="/machine/peripheral/xhci")
     backend = backend_from(directory)
-    with driver_session(directory) as driver:
-        selected = driver.expect("selected")
-        with closing(Hub(selected["hub_instance"], int(selected["hub_port"]))) as hub:
-            initial_configuration(hub)
+    identity = hardware_identity(device)
+    with closing(Hub(device["hub_instance"], device["hub_port"])) as hub:
+        read_configuration(hub, identity)
+        with driver_session(directory, device["id"]) as driver:
+            selected = driver.expect("selected")
+            if not confirm_selection(device, selected):
+                raise RuntimeError("The USB device changed before capture")
+            read_configuration(hub, identity)
             driver.stream.write(b"B")
             driver.expect("replug")
-            print("Unplug the iPad, wait two seconds, then plug it into the same USB port.", flush=True)
+            print("Unplug the selected USB device, then reconnect it to the same port.", flush=True)
             driver.expect("probe", timeout=105)
-            capture = initial_configuration(hub)
+            capture, configurations = read_configuration(hub, identity)
             driver.stream.write(b"P")
             driver.expect("switch")
-            with closing(MeasuredIpad(backend, capture, superspeed_for_session(hub))) as device:
-                proof = bridge(guest, device, lambda: still_connected(hub, capture, guest))
-    print("Windows iPad driver restored.", flush=True)
+            with closing(MeasuredUsbDevice(backend, capture, configurations, superspeed_for_session(hub))) as captured:
+                proof = bridge(guest, captured, lambda: still_connected(hub, capture, guest))
+    print("Windows USB driver restored.", flush=True)
     return proof
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vm-dir", required=True, type=Path, help="Directory containing qemu.pid")
+    parser.add_argument("--list", action="store_true", help="List USB device candidates without capturing them")
+    parser.add_argument("--device", help="Device key shown by --list")
+    parser.add_argument("--vm-dir", type=Path, help="Directory containing qemu.pid")
     parser.add_argument("--qmp", type=Path, help="QMP socket path, if outside the VM directory")
     parser.add_argument("--relay", type=Path, default=Path(__file__).with_name("qmp-relay.exe"))
-    parser.add_argument("--driver-dir", required=True, type=Path, help="Verified libusb-win32 bin/amd64 directory")
+    parser.add_argument("--driver-dir", type=Path, help="Verified libusb-win32 bin/amd64 directory")
     args = parser.parse_args(argv)
+    if not args.list and (args.vm_dir is None or args.driver_dir is None):
+        parser.error("--vm-dir and --driver-dir are required when connecting a device")
     try:
+        devices = list_devices()
+        if args.list:
+            print_devices(devices)
+            return 0
+        device = choose_device(devices, args.device)
         directory = args.vm_dir.resolve(strict=True)
         # Windows AF_UNIX sockets are reparse points that pathlib cannot resolve.
         qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").absolute()
         guest = Guest(directory, qmp_path, args.relay.resolve(strict=True))
-        proof = run(guest, args.driver_dir.resolve(strict=True))
-    except (OSError, ValueError, RuntimeError) as exc:
-        sys.exit(f"iPad USB session: {exc}")
+        proof = run(guest, args.driver_dir.resolve(strict=True), device)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Windows USB session: {exc}")
     if not proof:
-        sys.exit("The guest did not read the iPad device descriptor before the session ended.")
+        sys.exit("The guest did not read the USB device descriptor before the session ended.")
     return 0
 
 

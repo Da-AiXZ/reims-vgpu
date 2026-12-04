@@ -50,6 +50,29 @@ class ShellExecuteInfo(ct.Structure):
     ]
 
 
+def powershell():
+    executable = shutil.which("pwsh.exe")
+    if not executable:
+        raise FileNotFoundError("PowerShell 7 (pwsh.exe) is required")
+    return executable
+
+
+def worker_script():
+    return Path(__file__).with_name("driver-session.ps1")
+
+
+def list_devices():
+    result = subprocess.run([powershell(), "-NoProfile", "-NonInteractive",
+                             "-File", str(worker_script()), "-ListDevices"],
+                            capture_output=True, check=False, encoding="utf-8", timeout=45)
+    if result.returncode != 0:
+        raise OSError("Windows could not enumerate USB composite devices")
+    devices = json.loads(result.stdout.lstrip("\ufeff"))
+    if not isinstance(devices, list):
+        raise ValueError("Windows returned an invalid USB device list")
+    return devices
+
+
 class Driver:
     def __init__(self, directory):
         self.api = ct.WinDLL("kernel32", use_last_error=True)
@@ -68,15 +91,13 @@ class Driver:
         shell = ct.WinDLL("shell32", use_last_error=True)
         shell.ShellExecuteExW.argtypes = (ct.POINTER(ShellExecuteInfo),)
         if shell.IsUserAnAdmin():
-            raise PermissionError("start reims-ctl from an unelevated terminal")
+            raise PermissionError("start the USB helper from an unelevated terminal")
         token = secrets.token_hex(16)
-        self.name = r"\\.\pipe\reims-ipad-" + token
+        self.name = r"\\.\pipe\reims-usb-" + token
         self.stream = None
         self.buffer = bytearray()
-        pwsh = shutil.which("pwsh.exe")
-        if not pwsh:
-            raise FileNotFoundError("PowerShell 7 (pwsh.exe) is required")
-        args = ["-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("driver-session.ps1")),
+        pwsh = powershell()
+        args = ["-NoProfile", "-NonInteractive", "-File", str(worker_script()),
                 "-DriverDir", str(directory), "-OwnerPid", str(os.getpid()), "-Token", token]
         # The OS displays the UAC consent dialog. Only the driver supervisor is elevated.
         sei = ShellExecuteInfo(cbSize=ct.sizeof(ShellExecuteInfo), fMask=0x40 | 0x100,
@@ -151,7 +172,7 @@ class Driver:
                 while True:
                     msg = self.message(105)
                     if msg["state"] == "unplug":
-                        print("Unplug the iPad and leave it disconnected until Windows restoration finishes.", flush=True)
+                        print("Unplug the selected USB device and leave it disconnected until Windows restoration finishes.", flush=True)
                     if msg["state"] == "restored":
                         break
                     if msg["state"] == "error":
@@ -161,7 +182,7 @@ class Driver:
             finally:
                 self.stream.close()
         if self.api.WaitForSingleObject(self.process, 110000) != 0:
-            raise TimeoutError("the elevated driver worker is still restoring the iPad")
+            raise TimeoutError("the elevated driver worker is still restoring the device")
         status = wt.DWORD()
         if not self.api.GetExitCodeProcess(self.process, ct.byref(status)):
             raise ct.WinError(ct.get_last_error())
@@ -170,10 +191,14 @@ class Driver:
 
 
 @contextmanager
-def driver_session(directory):
+def driver_session(directory, instance_id):
+    selection = instance_id.encode("ascii")
+    if not selection or len(selection) > 255 or b"\n" in selection or b"\r" in selection:
+        raise ValueError("invalid USB device instance selector")
     driver = Driver(directory)
     try:
         driver.connect()
+        driver.stream.write(selection + b"\n")
         yield driver
     finally:
         try:
