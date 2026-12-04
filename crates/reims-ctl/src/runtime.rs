@@ -725,6 +725,22 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             )),
         }
     }
+    if vm.config.profile == Profile::Q35X86_64
+        && !vm
+            .config
+            .extra_args
+            .iter()
+            .any(|arg| arg == "-incoming" || arg.starts_with("-incoming="))
+        && let Some(value) = crate::processor::for_host(vm.config.cpus)
+    {
+        match crate::opencore::match_processor_type(vm, value) {
+            Ok(true) => progress("updated the OpenCore processor type for About This Mac"),
+            Ok(false) => {}
+            Err(error) => w.push(format!(
+                "{name}: could not update the OpenCore processor type ({error:#})"
+            )),
+        }
+    }
     w
 }
 
