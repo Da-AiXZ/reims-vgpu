@@ -147,7 +147,7 @@ thread_local! {
     static LAST_KEY_UNMAPPED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Parses a loopback http://127.0.0.1:<port><path> endpoint from REIMS_GO_INPUT_URL.
+/// Reads the loopback HTTP endpoint set by the Reims-Go input bridge.
 fn parse_loopback_input_url(raw: &str) -> Option<(SocketAddr, String)> {
     let rest = raw.trim().strip_prefix("http://127.0.0.1:")?;
     let (port_str, path) = match rest.find('/') {

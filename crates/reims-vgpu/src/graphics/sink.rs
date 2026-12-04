@@ -1313,8 +1313,10 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                     }
                     None => self.encode_converted(&read, texture, region, recorded),
                 }
-            } else {
+            } else if cfg!(windows) && reims_vgpu_window::env::settings().fixed_mode {
                 self.encode_scaled_scanout_copy(&scanout, texture, region, recorded)
+            } else {
+                None
             }
         }?;
         Some((command_buffer, None))
