@@ -1,9 +1,7 @@
-// RgfxDeviceName: the GPU name the kext states to the guest, from the host's device name in the
-// device info (RgfxDeviceInfo's name_len and name, written at RGFX_DEVICE_INFO_OFFSET when the
-// device is made). On an arm64 guest it is the host's name whole. On an x86-64 guest it is the
-// x86-64 name (rgfxX86Name): "AMD - " and the host's name without the vendor words "Intel" and
-// "NVIDIA", on every host GPU. The bundle's Metal device answers the same name as its `name`
-// on either guest (rgfxMetalNameOf, guest/bundle/src/RgfxCaps.hpp).
+// RgfxDeviceName: the PCI model the kext states to the guest and the compatibility name the
+// x86-64 Metal bundle answers. Both use the host's name from RgfxDeviceInfo. The PCI model
+// keeps the host's name on both architectures. The x86-64 Metal name adds "AMD - " and drops
+// the vendor words "Intel" and "NVIDIA" (rgfxX86Name, used by the bundle's rgfxMetalNameOf).
 //
 // A Mac's GPU states its name as its IOPCIDevice's `model`, an OSData of the name's bytes, which
 // System Information shows as the GPU's "Chipset Model"; without one it shows "Graphics" and the
@@ -11,9 +9,8 @@
 // 630's `model` is its 22 bytes and a NUL, the AMD Radeon Pro 5300M's its 20 bytes with none,
 // and System Information names both. So the kext sets `model` as the Intel's is: the name's
 // bytes, then a NUL. The host's name is its first name_len bytes (at most RGFX_DEVICE_NAME_LEN),
-// cut at a NUL among them. On an arm64 guest, a host that gave no name (name_len 0, or a NUL
-// first) has none stated; on an x86-64 guest it has "AMD - reims-graphics", as the bundle
-// answers.
+// cut at a NUL among them. The kext publishes no model when the host supplies no name
+// (name_len 0 or a NUL first).
 //
 // Why the x86-64 name holds no vendor word: WindowServer's compositor (SkyLight, read from its
 // code) takes a Metal device whose name holds "Intel" for an Intel GPU, and then scales a
@@ -25,9 +22,8 @@
 // macOS 26.7.2 and 15.8.2. The compositor's other test, a name holding "NVIDIA", is the other
 // vendor word: without either, every host takes the path of an AMD GPU's Mac.
 //
-// Header-only and free of the kernel's headers, so its native tests (tests/device_name_test.cpp,
-// built for the x86-64 kext's rules and, as device_name_arm64_test, the arm64e kext's) build it
-// as the kext does, and the bundle builds rgfxX86Name as the kext does.
+// Header-only and free of the kernel's headers, so the native tests and Metal bundle can
+// build it too.
 //
 // Our own code; it depends only on the committed wire header.
 #ifndef RGFX_DEVICE_NAME_HPP_
@@ -37,10 +33,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-
-#ifndef RGFX_GUEST_ARM64
-#define RGFX_GUEST_ARM64 0
-#endif
 
 // The bytes of RgfxDeviceInfo the kext reads for the name: from name_len to the name's end.
 static constexpr uint64_t kRgfxDeviceNameFirst = offsetof(RgfxDeviceInfo, name_len);
@@ -54,8 +46,8 @@ static constexpr size_t kRgfxX86NamePrefixLen = sizeof(kRgfxX86NamePrefix) - 1;
 // The most bytes of an x86-64 name: the prefix, a whole name field and a NUL.
 static constexpr size_t kRgfxX86NameMax = kRgfxX86NamePrefixLen + RGFX_DEVICE_NAME_LEN + 1;
 
-// The most bytes of `model`: the x86-64 name's, the longer of the two guests'.
-static constexpr size_t kRgfxDeviceModelMax = kRgfxX86NameMax;
+// The most bytes of `model`: the full name field and a NUL.
+static constexpr size_t kRgfxDeviceModelMax = RGFX_DEVICE_NAME_LEN + 1;
 
 // The vendor words the x86-64 name holds none of, and the marks it takes out with one directly
 // before them: "(R)" and "(TM)", and the UTF-8 of "®" and "™". In lower case: each matches in
@@ -138,7 +130,7 @@ inline size_t rgfxX86Name(const uint8_t *name, size_t length, char (&out)[kRgfxX
 	return kRgfxX86NamePrefixLen + n;
 }
 
-// `model`'s bytes on an arm64 guest into `out`, from a name_len and the name field's
+// `model`'s bytes into `out`, from a name_len and the name field's
 // RGFX_DEVICE_NAME_LEN bytes: the host's name and a NUL. How many, its NUL counted, or 0 when
 // the host gave no name.
 inline size_t rgfxDeviceModel(uint32_t nameLen, const uint8_t *name, uint8_t (&out)[kRgfxDeviceModelMax])
@@ -155,23 +147,14 @@ inline size_t rgfxDeviceModel(uint32_t nameLen, const uint8_t *name, uint8_t (&o
 	return n + 1;
 }
 
-// `model`'s bytes on an x86-64 guest into `out`, from a name_len and the name field's
-// RGFX_DEVICE_NAME_LEN bytes: the x86-64 name (rgfxX86Name) and a NUL. How many, its NUL
-// counted; never 0.
-inline size_t rgfxDeviceModelX86(uint32_t nameLen, const uint8_t *name, uint8_t (&out)[kRgfxDeviceModelMax])
-{
-	return rgfxX86Name(name, nameLen, reinterpret_cast<char (&)[kRgfxX86NameMax]>(out)) + 1;
-}
-
-// `model`'s bytes out of the device info's bytes from kRgfxDeviceNameFirst to kRgfxDeviceNameEnd,
-// as the kext's guest takes them (RGFX_GUEST_ARM64).
+// `model`'s bytes out of the device info span.
 inline size_t rgfxDeviceModelFrom(const uint8_t *span, uint8_t (&out)[kRgfxDeviceModelMax])
 {
 	uint32_t nameLen = 0;
 	for (unsigned i = 0; i < sizeof(nameLen); i++)
 		nameLen |= static_cast<uint32_t>(span[i]) << (8 * i);
 	const uint8_t *name = span + (offsetof(RgfxDeviceInfo, name) - kRgfxDeviceNameFirst);
-	return RGFX_GUEST_ARM64 ? rgfxDeviceModel(nameLen, name, out) : rgfxDeviceModelX86(nameLen, name, out);
+	return rgfxDeviceModel(nameLen, name, out);
 }
 
 #endif // RGFX_DEVICE_NAME_HPP_

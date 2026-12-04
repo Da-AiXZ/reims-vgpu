@@ -212,8 +212,7 @@ std::string rgfxFamilyNameOf(const char *name);
 std::string rgfxVendorNameOf(const char *name);
 
 /// The `name` an x86-64 guest's Metal device answers where the host names its GPU `hostName`
-/// (the device info's name, NUL-terminated): the kext's x86-64 name (rgfxX86Name,
-/// guest/kext/src/RgfxDeviceName.hpp), which the kext states as the GPU's `model` too. That is
+/// (the device info's name, NUL-terminated): rgfxX86Name (guest/kext/src/RgfxDeviceName.hpp). It is
 /// "AMD - " and the host's name with the vendor words "Intel" and "NVIDIA" taken out, in any
 /// case, each with a mark directly after it ("(R)", "(TM)", "®", "™") and then one space, on
 /// every type of GPU (integrated, discrete, virtual, CPU, other): "AMD - Iris(R) Xe Graphics
