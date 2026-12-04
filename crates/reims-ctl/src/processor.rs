@@ -1,84 +1,127 @@
-//! Apple SMBIOS processor types for the host CPU family shown in an x86-64 macOS guest.
+//! The processor an x86-64 guest's About This Mac names, from the host's CPU.
+//!
+//! macOS names the processor from two values of the guest's, never from CPUID's brand string:
+//! Apple's processor type, SMBIOS type 131, whose high byte is the family ("Intel Core i7"), and
+//! the core count `machdep.cpu.core_count` reads, which with QEMU's CPU is the VM's vCPUs rounded
+//! up to a power of two: 4 for 3 vCPUs, 8 for 5 to 8, 16 for 9 to 16 (measured at 3 to 9 vCPUs on
+//! macOS 26.7.2; System Information's "Total Number of Cores" is the vCPUs themselves, SMBIOS type
+//! 4's). The name is the family with that count before it, "Quad-Core Intel Core i7", where Apple's
+//! table of names has that pair, and "Unknown" where it has not: the table is Intel's Macs'
+//! (AppleSystemInfo's Processors.loctable), which has, among others, "Dual-Core" and "Quad-Core
+//! Intel Core i3", "Dual-Core", "Quad-Core", "6-Core" and "8-Core Intel Core i5" and "Intel Core
+//! i7", "6-Core", "8-Core" and "10-Core Intel Core i9", "Single-Core", "Dual-Core", "Quad-Core" and
+//! "6-Core Intel Xeon", and "8-Core" to "28-Core Intel Xeon W". Only the powers of two are reached,
+//! so a VM of 9 vCPUs or more on a Core i9 host is "Unknown" (16 cores), as is one of 5 to 8 on a
+//! Core i3 host. About This Mac, Settings' About and System Information show the same name ("x86-64
+//! macOS guests: About This Mac", docs/qemu.md).
+//!
+//! OpenCore writes type 131 from its config.plist's PlatformInfo > Generic > ProcessorType, and
+//! picks one itself where that is 0, as reims-util's images have it: from QEMU's CPU, model 0x5E,
+//! with no family in its brand string, it picks 0x0905, Core i3, which shows as "Quad-Core Intel
+//! Core i3" with 4 vCPUs and "Unknown" with 8 (measured on macOS 26.7.2). reims-ctl writes the
+//! value for the host's CPU on cold starts when the image uses automatic detection
+//! ([`crate::opencore::match_processor_type`]). Where Apple has no name for the family and core
+//! count, the image keeps its setting. The processor type controls the displayed name.
 
-/// Returns the OpenCore ProcessorType for this host's CPU family and the guest's vCPU count.
-#[cfg(target_arch = "x86_64")]
-pub fn for_host(cpus: u32) -> Option<u16> {
-    use std::arch::x86_64::__cpuid;
-
-    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-        return None;
-    }
-
-    let bytes: Vec<u8> = (0x8000_0002..=0x8000_0004)
-        .flat_map(|leaf| {
-            let registers = __cpuid(leaf);
-            [registers.eax, registers.ebx, registers.ecx, registers.edx]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-        })
-        .collect();
-    let brand = String::from_utf8_lossy(&bytes);
-    for_brand(
-        brand.trim_matches(|c: char| c == '\0' || c.is_whitespace()),
-        cpus,
-    )
+/// A family of the host's CPU that Apple has names for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    CoreI3,
+    CoreI5,
+    CoreI7,
+    CoreI9,
+    Xeon,
 }
 
-/// Other host architectures do not expose an x86 CPU brand.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn for_host(_cpus: u32) -> Option<u16> {
-    None
-}
-
-#[cfg(any(target_arch = "x86_64", test))]
-fn for_brand(brand: &str, cpus: u32) -> Option<u16> {
-    let normalized = brand
-        .to_ascii_lowercase()
-        .replace("(r)", " ")
-        .replace("(tm)", " ");
-    let words: Vec<_> = normalized
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|word| !word.is_empty())
-        .collect();
-    if words
-        .iter()
-        .any(|word| matches!(*word, "xeon" | "threadripper" | "epyc"))
-    {
-        // macOS counts 5–8 vCPUs as eight cores, which has a name in the Xeon W family.
-        return match cpus {
-            1..=4 => Some(0x0501),
-            5..=16 => Some(0x0F01),
+impl Family {
+    /// The family a CPU's brand string states, by its words, whatever their case, "(R)" and
+    /// "(TM)" aside:
+    /// - Intel's "i3", "i5", "i7" and "i9", alone or before a model number ("Core(TM) i7-8700B");
+    /// - Intel's newer "Core Ultra 5", "Core Ultra 7" and "Core Ultra 9", and "Core 3" to "Core 7",
+    ///   as the same steps;
+    /// - "Xeon", and AMD's "Threadripper" and "EPYC", as Xeon;
+    /// - AMD's "Ryzen 3", "Ryzen 5", "Ryzen 7" and "Ryzen 9", "AI" and "PRO" between the two
+    ///   words read past ("Ryzen AI 9 HX 370"), as i3 to i9, the same rank.
+    ///
+    /// None for any other: a Pentium, a Celeron, a Core 2, an Athlon, an "AI Max+".
+    pub fn of(brand: &str) -> Option<Family> {
+        let words: Vec<String> = brand
+            .to_ascii_lowercase()
+            .replace("(r)", " ")
+            .replace("(tm)", " ")
+            .split(|c: char| c.is_whitespace() || c == '-')
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect();
+        let has = |w: &str| words.iter().any(|x| x == w);
+        if has("xeon") || has("threadripper") || has("epyc") {
+            return Some(Family::Xeon);
+        }
+        let rank = |w: &str| match w {
+            "3" | "i3" => Some(Family::CoreI3),
+            "5" | "i5" => Some(Family::CoreI5),
+            "7" | "i7" => Some(Family::CoreI7),
+            "9" | "i9" => Some(Family::CoreI9),
             _ => None,
         };
-    }
-
-    // Apple's name table is keyed by family and the core count reported by the guest.
-    // Keep automatic detection where this family has no label for the VM's topology.
-    let processor_type = |rank: &str| match (rank, cpus) {
-        ("3", 2..=4) => Some(0x0909),
-        ("5", 2..=8) => Some(0x0609),
-        ("7", 2..=8) => Some(0x0709),
-        ("9", 5..=8) => Some(0x1009),
-        _ => None,
-    };
-    if let Some(value) = words
-        .iter()
-        .find_map(|word| word.strip_prefix('i').and_then(processor_type))
-    {
-        return Some(value);
-    }
-
-    // Intel Core and AMD Ryzen ranks share Apple's corresponding display families.
-    words.iter().enumerate().find_map(|(index, word)| {
-        let qualifiers: &[&str] = match *word {
-            "core" => &["ultra"],
-            "ryzen" => &["ai", "pro"],
-            _ => return None,
-        };
-        let rank = words[index + 1..]
+        if let Some(f) = words
             .iter()
-            .find(|word| !qualifiers.contains(word))?;
-        processor_type(rank)
+            .find_map(|w| w.starts_with('i').then(|| rank(w)).flatten())
+        {
+            return Some(f);
+        }
+        // The rank after "Core" ("Ultra" read past) or "Ryzen" ("AI" and "PRO" read past).
+        words.iter().enumerate().find_map(|(i, w)| {
+            let skip: &[&str] = match w.as_str() {
+                "core" => &["ultra"],
+                "ryzen" => &["ai", "pro"],
+                _ => return None,
+            };
+            let next = words[i + 1..]
+                .iter()
+                .find(|x| !skip.contains(&x.as_str()))?;
+            next.parse::<u8>().ok().and_then(|_| rank(next))
+        })
+    }
+
+    /// Apple's processor type for the family, in a guest of `cpus` vCPUs: a value Intel's Macs
+    /// had, whose family Apple's table names at the core count macOS reads, `cpus` rounded up to
+    /// a power of two, where any of the family's types is named there. A Xeon is "Intel Xeon",
+    /// 0x0501, up to 4 vCPUs, and "Intel Xeon W", 0x0F01, from 5 to 16: macOS counts 5 to 8 vCPUs as 8
+    /// cores, which "Intel Xeon" has no name for and "Intel Xeon W" has. Returns 0 where Apple has no name.
+    pub fn processor_type(self, cpus: u32) -> u16 {
+        match (self, cpus) {
+            (Family::CoreI3, 2..=4) => 0x0909,
+            (Family::CoreI5, 2..=8) => 0x0609,
+            (Family::CoreI7, 2..=8) => 0x0709,
+            (Family::CoreI9, 5..=8) => 0x1009,
+            (Family::Xeon, 1..=4) => 0x0501,
+            (Family::Xeon, 5..=16) => 0x0F01,
+            _ => 0,
+        }
+    }
+}
+
+/// The ProcessorType an x86-64 VM of `cpus` vCPUs gets on a host whose CPU's brand string is
+/// `brand`: its family's ([`Family::processor_type`]), or 0, OpenCore's own pick, where it states
+/// none or the host gives none.
+pub fn processor_type(brand: Option<&str>, cpus: u32) -> u16 {
+    brand
+        .and_then(Family::of)
+        .map_or(0, |f| f.processor_type(cpus))
+}
+
+/// Apple's name for the family of a processor type, as About This Mac shows it after the core
+/// count: "Intel Core i7"; None for 0 and any type reims-ctl does not write.
+pub fn family_name(processor_type: u16) -> Option<&'static str> {
+    Some(match processor_type >> 8 {
+        0x09 => "Intel Core i3",
+        0x06 => "Intel Core i5",
+        0x07 => "Intel Core i7",
+        0x10 => "Intel Core i9",
+        0x05 => "Intel Xeon",
+        0x0F => "Intel Xeon W",
+        _ => return None,
     })
 }
 
@@ -86,68 +129,91 @@ fn for_brand(brand: &str, cpus: u32) -> Option<u16> {
 mod tests {
     use super::*;
 
+    /// Each brand string to the family it states: Intel's words from the first Core i7 to Core
+    /// Ultra, Xeon's, and AMD's Ryzen ranks, Threadripper and EPYC; None where it states none.
     #[test]
-    fn host_brand_maps_to_an_apple_processor_type() {
-        for (brand, cpus, expected) in [
-            ("Intel(R) Core(TM) i7 CPU         920  @ 2.67GHz", 4, 0x0709),
-            ("Intel(R) Core(TM) i3-8100B CPU @ 3.60GHz", 4, 0x0909),
-            ("Intel(R) Core(TM) i5-1035G1 CPU @ 1.00GHz", 4, 0x0609),
-            ("12th Gen Intel(R) Core(TM) i5-12400", 8, 0x0609),
-            ("12th Gen Intel(R) Core(TM) i7-12700H", 8, 0x0709),
-            ("13th Gen Intel(R) Core(TM) i9-13900H", 8, 0x1009),
-            ("Intel(R) Core(TM) Ultra 5 125H", 6, 0x0609),
-            ("Intel(R) Core(TM) Ultra 7 155H", 8, 0x0709),
-            ("Intel(R) Core(TM) Ultra 9 275HX", 8, 0x1009),
-            ("Intel(R) Core(TM) 3 100U", 4, 0x0909),
-            ("Intel(R) Core(TM) 7 150U", 8, 0x0709),
-            ("Intel(R) Xeon(R) W-2145 CPU @ 3.70GHz", 4, 0x0501),
-            ("Intel(R) Xeon(R) W-2145 CPU @ 3.70GHz", 5, 0x0F01),
-            ("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", 6, 0x0F01),
-            ("Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz", 8, 0x0F01),
-            ("AMD Ryzen 3 3200G with Radeon Vega Graphics", 4, 0x0909),
-            ("AMD Ryzen 5 5600X 6-Core Processor", 6, 0x0609),
-            ("AMD Ryzen 5 PRO 4650G with Radeon Graphics", 8, 0x0609),
-            ("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", 4, 0x0709),
-            ("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", 8, 0x0709),
-            ("AMD Ryzen 7 8745H w/ Radeon 780M Graphics", 8, 0x0709),
-            ("AMD Ryzen 9 7950X 16-Core Processor", 8, 0x1009),
-            ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M Graphics", 8, 0x1009),
-            ("AMD Ryzen AI 7 PRO 360 w/ Radeon 880M Graphics", 8, 0x0709),
-            ("AMD Ryzen Threadripper PRO 5995WX 64-Cores", 1, 0x0501),
-            ("AMD EPYC 7763 64-Core Processor", 8, 0x0F01),
-        ] {
-            assert_eq!(for_brand(brand, cpus), Some(expected), "{brand}");
+    fn a_brand_string_states_its_family() {
+        use Family::*;
+        let cases: &[(&str, Option<Family>)] = &[
+            (
+                "Intel(R) Core(TM) i7 CPU         920  @ 2.67GHz",
+                Some(CoreI7),
+            ),
+            ("Intel(R) Core(TM) i3-8100B CPU @ 3.60GHz", Some(CoreI3)),
+            ("Intel(R) Core(TM) i5-1035G1 CPU @ 1.00GHz", Some(CoreI5)),
+            ("Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz", Some(CoreI7)),
+            ("12th Gen Intel(R) Core(TM) i7-12700H", Some(CoreI7)),
+            ("13th Gen Intel(R) Core(TM) i9-13900H", Some(CoreI9)),
+            ("Intel(R) Core(TM) Ultra 5 125H", Some(CoreI5)),
+            ("Intel(R) Core(TM) Ultra 7 155H", Some(CoreI7)),
+            ("Intel(R) Core(TM) Ultra 9 275HX", Some(CoreI9)),
+            ("Intel(R) Core(TM) 3 100U", Some(CoreI3)),
+            ("Intel(R) Core(TM) 7 150U", Some(CoreI7)),
+            ("Intel(R) Xeon(R) W-2145 CPU @ 3.70GHz", Some(Xeon)),
+            ("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", Some(Xeon)),
+            ("Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz", Some(Xeon)),
+            ("AMD Ryzen 3 3200G with Radeon Vega Graphics", Some(CoreI3)),
+            ("AMD Ryzen 5 5600X 6-Core Processor", Some(CoreI5)),
+            ("AMD Ryzen 5 PRO 4650G with Radeon Graphics", Some(CoreI5)),
+            ("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", Some(CoreI7)),
+            ("AMD Ryzen 7 8745H w/ Radeon 780M Graphics", Some(CoreI7)),
+            ("AMD Ryzen 9 7950X 16-Core Processor", Some(CoreI9)),
+            ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", Some(CoreI9)),
+            ("AMD Ryzen AI 7 PRO 360 w/ Radeon 880M", Some(CoreI7)),
+            ("AMD Ryzen Threadripper PRO 5995WX 64-Cores", Some(Xeon)),
+            ("AMD EPYC 7763 64-Core Processor", Some(Xeon)),
+            ("Intel(R) Core(TM)2 Duo CPU     E8400  @ 3.00GHz", None),
+            ("Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz", None),
+            ("Intel(R) Pentium(R) Gold 7505 @ 2.00GHz", None),
+            ("Intel(R) Celeron(R) N4020 CPU @ 1.10GHz", None),
+            ("Intel(R) N100", None),
+            ("AMD Athlon Silver 3050U with Radeon Graphics", None),
+            ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S", None),
+            ("AMD Ryzen Z1 Extreme", None),
+            ("Intel Core Processor (Skylake, IBRS, no TSX)", None),
+            ("", None),
+        ];
+        for (brand, family) in cases {
+            assert_eq!(Family::of(brand), *family, "{brand:?}");
         }
     }
 
+    /// The value for each family, which Apple's table names: Core i3 to i9 by their family's
+    /// type at a supported count, a Xeon as "Intel Xeon" up to 4 vCPUs and "Intel Xeon W" from 5;
+    /// 0 where the host states no family, or gives no brand string.
     #[test]
-    fn a_family_without_a_label_for_the_core_count_keeps_automatic_detection() {
-        for (brand, cpus) in [
-            ("Intel Core i3-8100B", 8),
-            ("Intel Core i5-12400", 1),
-            ("Intel Core i7-12700", 10),
-            ("Intel Core i9-13900H", 4),
-            ("Intel Xeon E5-2680", 17),
-        ] {
-            assert_eq!(for_brand(brand, cpus), None, "{brand}");
+    fn each_family_has_its_processor_type() {
+        let i7 = Some("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics");
+        assert_eq!(processor_type(i7, 8), 0x0709);
+        assert_eq!(processor_type(i7, 4), 0x0709);
+        assert_eq!(
+            processor_type(Some("13th Gen Intel(R) Core(TM) i9-13900H"), 8),
+            0x1009
+        );
+        assert_eq!(
+            processor_type(Some("Intel(R) Core(TM) i3-8100B"), 4),
+            0x0909
+        );
+        assert_eq!(
+            processor_type(Some("Intel(R) Core(TM) Ultra 5 125H"), 6),
+            0x0609
+        );
+        let xeon = Some("Intel(R) Xeon(R) W-2145 CPU @ 3.70GHz");
+        assert_eq!(processor_type(xeon, 1), 0x0501);
+        assert_eq!(processor_type(xeon, 4), 0x0501);
+        assert_eq!(processor_type(xeon, 5), 0x0F01);
+        assert_eq!(processor_type(xeon, 6), 0x0F01);
+        assert_eq!(processor_type(xeon, 8), 0x0F01);
+        assert_eq!(processor_type(Some("Intel(R) Pentium(R) Gold 7505"), 4), 0);
+        assert_eq!(
+            processor_type(Some("Intel(R) Core(TM) i5-12400"), 8),
+            0x0609
+        );
+        assert_eq!(processor_type(Some("Intel(R) Core(TM) i9-13900H"), 4), 0);
+        assert_eq!(processor_type(None, 8), 0);
+        for t in [0x0909, 0x0609, 0x0709, 0x1009, 0x0501, 0x0F01] {
+            assert!(family_name(t).is_some(), "{t:#06x}");
         }
-    }
-
-    #[test]
-    fn an_unrecognized_host_leaves_processor_type_to_opencore() {
-        for brand in [
-            "Intel(R) Core(TM)2 Duo CPU     E8400  @ 3.00GHz",
-            "Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz",
-            "Intel(R) Pentium(R) Gold 7505 @ 2.00GHz",
-            "Intel(R) Celeron(R) N4020 CPU @ 1.10GHz",
-            "Intel(R) N100",
-            "AMD Athlon Silver 3050U with Radeon Graphics",
-            "AMD Ryzen AI Max+ 395 w/ Radeon 8060S",
-            "AMD Ryzen Z1 Extreme",
-            "Intel Core Processor (Skylake, IBRS, no TSX)",
-            "",
-        ] {
-            assert_eq!(for_brand(brand, 8), None, "{brand}");
-        }
+        assert_eq!(family_name(0), None);
     }
 }

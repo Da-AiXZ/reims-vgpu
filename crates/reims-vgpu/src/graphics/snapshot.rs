@@ -8,23 +8,22 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
     RGFX_CMD_COMPUTE_PIPELINE_CREATE, RGFX_CMD_DEPTH_STENCIL_CREATE,
     RGFX_CMD_DYNAMIC_LIBRARY_CREATE, RGFX_CMD_EVENT_CREATE, RGFX_CMD_FENCE_CREATE,
-    RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE,
-    RGFX_CMD_FUNCTION_TABLE_SET, RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY,
-    RGFX_CMD_HEAP_OVER_PAGES, RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_ICB_CREATE,
-    RGFX_CMD_ICB_SLOTS, RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_ICB_WRITE,
-    RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
-    RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-    RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RATE_MAP_CREATE,
-    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE,
-    RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME,
-    RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER,
-    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_VIEW, RGFX_SURFACE_PAGES_ATTACH,
-    RgfxComputePipelineCreate, RgfxDynamicLibraryCreate, RgfxFunctionHandleCreate,
-    RgfxFunctionTableSet, RgfxLibraryLookup, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
-    RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectDestroy, RgfxPageRun,
-    RgfxPipelineLibrary, RgfxRenderPipelineCreate, RgfxSharedEventImport, RgfxSharedEventName,
-    RgfxSharedEventUnname, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxTextureCreate,
-    RgfxTextureFromBuffer, RgfxTextureView,
+    RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE, RGFX_CMD_FUNCTION_TABLE_SET,
+    RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_PAGES,
+    RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_SLOTS, RGFX_CMD_ICB_SLOTS_IN_PAGES,
+    RGFX_CMD_ICB_WRITE, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+    RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MANAGED_TEXTURE_CREATE,
+    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_QUEUE_CREATE,
+    RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE,
+    RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT,
+    RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_TEXTURE_CREATE,
+    RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_VIEW,
+    RGFX_SURFACE_PAGES_ATTACH, RgfxComputePipelineCreate, RgfxDynamicLibraryCreate,
+    RgfxFunctionHandleCreate, RgfxFunctionTableSet, RgfxLibraryLookup, RgfxLinearTextureFromBuffer,
+    RgfxLinkedFunction, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectDestroy,
+    RgfxPageRun, RgfxPipelineLibrary, RgfxRenderPipelineCreate, RgfxSharedEventImport,
+    RgfxSharedEventName, RgfxSharedEventUnname, RgfxSurfacePages, RgfxSurfacePagesLayout,
+    RgfxTextureCreate, RgfxTextureFromBuffer, RgfxTextureView,
 };
 use reims_vgpu_vulkan::core::sync::Mutex;
 use zerocopy::{FromBytes, IntoBytes};
@@ -100,12 +99,9 @@ impl LiveLog {
                 if let Ok((m, _)) = RgfxObjectDestroy::read_from_prefix(message) {
                     let mut st = self.state.lock();
                     st.standalone_textures.remove(&m.obj_id);
-                    let prev_destroy = st
-                        .records
-                        .iter()
-                        .rposition(|r| {
-                            r.obj_id == m.obj_id && r.msg_type == RGFX_CMD_OBJECT_DESTROY
-                        });
+                    let prev_destroy = st.records.iter().rposition(|r| {
+                        r.obj_id == m.obj_id && r.msg_type == RGFX_CMD_OBJECT_DESTROY
+                    });
                     let search_from = prev_destroy.map_or(0, |i| i + 1);
                     let Some(inc_rel) = st.records[search_from..]
                         .iter()
@@ -290,7 +286,10 @@ impl LiveLog {
         };
         let mut st = self.state.lock();
         if flags & RGFX_SURFACE_PAGES_ATTACH != 0 {
-            st.surface_pages.entry(pages.block_offset).or_default().push(rec);
+            st.surface_pages
+                .entry(pages.block_offset)
+                .or_default()
+                .push(rec);
         } else {
             st.surface_pages.insert(pages.block_offset, vec![rec]);
         }
@@ -378,7 +377,10 @@ impl LiveLog {
         st.records = records;
         st.surface_pages.clear();
         for sp in surface_pages {
-            st.surface_pages.entry(sp.pages.block_offset).or_default().push(sp);
+            st.surface_pages
+                .entry(sp.pages.block_offset)
+                .or_default()
+                .push(sp);
         }
         st.standalone_textures = standalone_textures;
         let n = st.presented_surfaces.len().min(presented_surfaces.len());
