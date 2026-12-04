@@ -113,10 +113,11 @@ impl LiveLog {
                     let inc_seq = st.records[inc_start].seq;
                     let mut named_events: Vec<u64> = Vec::new();
                     for r in &st.records[inc_start..] {
-                        if r.obj_id == m.obj_id && r.msg_type == RGFX_CMD_SHARED_EVENT_NAME {
-                            if let Ok((n, _)) = RgfxSharedEventName::read_from_prefix(&r.bytes) {
-                                named_events.push(n.name);
-                            }
+                        if r.obj_id == m.obj_id
+                            && r.msg_type == RGFX_CMD_SHARED_EVENT_NAME
+                            && let Ok((n, _)) = RgfxSharedEventName::read_from_prefix(&r.bytes)
+                        {
+                            named_events.push(n.name);
                         }
                     }
                     let referenced = st.records[inc_start + 1..].iter().any(|r| {
@@ -126,11 +127,11 @@ impl LiveLog {
                         if record_parent_ids(r).contains(&m.obj_id) {
                             return true;
                         }
-                        if !named_events.is_empty() && r.msg_type == RGFX_CMD_SHARED_EVENT_IMPORT {
-                            if let Ok((imp, _)) = RgfxSharedEventImport::read_from_prefix(&r.bytes)
-                            {
-                                return named_events.contains(&imp.name);
-                            }
+                        if !named_events.is_empty()
+                            && r.msg_type == RGFX_CMD_SHARED_EVENT_IMPORT
+                            && let Ok((imp, _)) = RgfxSharedEventImport::read_from_prefix(&r.bytes)
+                        {
+                            return named_events.contains(&imp.name);
                         }
                         false
                     });
@@ -327,9 +328,7 @@ impl LiveLog {
         st.records.clear();
         st.surface_pages.clear();
         st.standalone_textures.clear();
-        for slot in &mut st.presented_surfaces {
-            *slot = 0;
-        }
+        st.presented_surfaces.fill(0);
     }
 
     pub(crate) fn export(
@@ -561,12 +560,10 @@ fn record_parent_ids(rec: &LogRecord) -> Vec<u64> {
         RGFX_CMD_FUNCTION_TABLE_SET => {
             if let Ok((m, rest)) = RgfxFunctionTableSet::read_from_prefix(b) {
                 let count = m.count as usize;
-                for chunk in rest.chunks_exact(8).take(count) {
-                    if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
-                        let id = u64::from_le_bytes(arr);
-                        if id != 0 {
-                            out.push(id);
-                        }
+                for chunk in rest.as_chunks::<8>().0.iter().take(count) {
+                    let id = u64::from_le_bytes(*chunk);
+                    if id != 0 {
+                        out.push(id);
                     }
                 }
             }
@@ -667,13 +664,12 @@ fn compact_records(records: &[LogRecord]) -> Vec<LogRecord> {
                     if let Ok((m, _)) = RgfxSharedEventName::read_from_prefix(&r.bytes) {
                         active_name_inc.insert(m.name, inc);
                     }
-                } else if r.msg_type == RGFX_CMD_SHARED_EVENT_IMPORT {
-                    if let Ok((m, _)) = RgfxSharedEventImport::read_from_prefix(&r.bytes)
-                        && let Some(&ninc) = active_name_inc.get(&m.name)
-                        && ninc != inc
-                    {
-                        deps[inc].push(ninc);
-                    }
+                } else if r.msg_type == RGFX_CMD_SHARED_EVENT_IMPORT
+                    && let Ok((m, _)) = RgfxSharedEventImport::read_from_prefix(&r.bytes)
+                    && let Some(&ninc) = active_name_inc.get(&m.name)
+                    && ninc != inc
+                {
+                    deps[inc].push(ninc);
                 }
                 rec_inc.push(Some(inc));
             }

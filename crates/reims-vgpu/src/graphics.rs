@@ -1618,19 +1618,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
-    fn quiesce_device(&self) -> Option<Arc<GraphicsControl<P>>> {
+    fn quiesce_device(&self, control: Option<&GraphicsControl<P>>) {
         self.device.quiesce();
         if let Some(pool) = &self.pool {
             pool.quiesce();
         }
-        let control = self.ending.upgrade()?;
+        let Some(control) = control else {
+            return;
+        };
         control.pool.wait_idle();
         control.icb_worker.flush();
         let decoder = control.decoder();
         decoder.flush_workers();
         decoder.flush_all_surface_caches(&control.device);
         control.device.wait_idle();
-        Some(control)
     }
 
     /// Quiesces the graphics device prior to VM RAM & state snapshotting: pauses VBLANK/rings,
@@ -1638,7 +1639,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// RAM, and waits for GPU idle.
     pub fn quiesce(&self) -> Result<(), Error> {
         entry::run(|_| {
-            let _ = self.quiesce_device();
+            self.quiesce_device(self.ending.upgrade().as_deref());
             Ok(())
         })
     }
@@ -1655,8 +1656,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// buffers/textures) into a portable byte blob for suspend-to-disk.
     pub fn snapshot_save(&self) -> Result<Vec<u8>, Error> {
         entry::run(|_| {
-            let t0 = std::time::Instant::now();
-            let control = self.quiesce_device().ok_or(Error::HostResources)?;
+            let control = self.ending.upgrade().ok_or(Error::HostResources)?;
+            let started = control.pool.now();
+            self.quiesce_device(Some(&control));
             let decoder = control.decoder();
 
             let mut device_snapshot = Vec::new();
@@ -1701,7 +1703,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 presented_surfaces,
                 live_values,
             };
-            let t_exp = t0.elapsed();
+            let export_time = control.pool.now().saturating_duration_since(started);
             let n_tex = snap.live_values.textures.len();
             let tex_bytes: usize = snap.live_values.textures.iter().map(|(_, b)| b.len()).sum();
             let n_caches = snap.live_values.surface_caches.len();
@@ -1715,8 +1717,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             log::info!(
                 target: "reims_vgpu::graphics",
                 "snapshot_save done in {:.2}s (export={:.2}s): total={} B, textures={} ({:.1} MiB), unattached_caches={} ({:.1} MiB)",
-                t0.elapsed().as_secs_f64(),
-                t_exp.as_secs_f64(),
+                control.pool.now().saturating_duration_since(started).as_secs_f64(),
+                export_time.as_secs_f64(),
                 encoded.len(),
                 n_tex,
                 tex_bytes as f64 / (1024.0 * 1024.0),

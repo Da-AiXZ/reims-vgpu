@@ -1170,19 +1170,25 @@ impl Pool {
 
     /// The pieces the guest may use and the host mapped, by address: `(physical_address,
     /// length)`.
-    #[allow(
-        dead_code,
-        reason = "the guest's side of the pool (its ring messages) calls it once it lands"
-    )]
+    #[cfg(test)]
+    pub fn live(&self) -> Vec<(u64, u64)> {
+        let st = self.shared.state.lock();
+        st.pieces
+            .iter()
+            .filter(|(_, p)| p.mapped == Mapped::Live)
+            .map(|(&a, p)| (a, p.block.len))
+            .collect()
+    }
+
     /// Waits until in-flight pool take workers and zeroer are idle.
     pub(crate) fn quiesce(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = (self.shared.now)().saturating_add(Duration::from_secs(5));
         loop {
             let busy = {
                 let st = self.shared.state.lock();
                 st.workers > 0 || st.zeroer || st.serving > 0 || !st.asks.is_empty()
             };
-            if !busy || std::time::Instant::now() >= deadline {
+            if !busy || (self.shared.now)() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1261,7 +1267,11 @@ impl Pool {
                 let piece_carves = snap
                     .carves
                     .iter()
-                    .filter(|c| c.gpa >= *gpa && c.gpa < *gpa + blk.len)
+                    .filter(|c| {
+                        c.gpa
+                            .checked_sub(*gpa)
+                            .is_some_and(|offset| offset < blk.len)
+                    })
                     .count() as u64;
                 st.by_block.insert(blk.id, *gpa);
                 st.pieces.insert(
