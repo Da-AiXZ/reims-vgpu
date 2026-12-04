@@ -234,6 +234,22 @@ def still_connected(hub, initial, guest):
         return False
 
 
+def wait_for_reappear(hub, identity, timeout=20):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        try:
+            current = hub.connection()
+        except (OSError, ValueError):
+            current = None
+        if current is not None and current.identity[:2] == identity[:2]:
+            try:
+                return current, forwardable_configurations(hub, current)
+            except ValueError:
+                pass
+        sleep(0.25)
+    return None
+
+
 def export_device(listener, guest, device, done, present):
     listener.settimeout(0.25)
     deadline = monotonic() + 25
@@ -393,9 +409,60 @@ def run(guest, directory, device, state=None):
             driver.stream.write(b"P")
             driver.expect("switch", cancelled=cancelled)
             superspeed = superspeed_for_session(hub)
-            with closing(UsbDevice(backend, capture, configurations)) as physical:
-                captured = MeasuredUsbDevice(physical, superspeed)
-                proof = bridge(guest, captured, lambda: still_connected(hub, capture, guest), state)
+            proof = False
+            attempt = 0
+            while True:
+                if cancelled():
+                    raise SessionCancelled
+                physical = None
+                retry_deadline = monotonic() + (15 if attempt else 0)
+                while physical is None:
+                    try:
+                        physical = UsbDevice(backend, capture, configurations)
+                    except OSError:
+                        if monotonic() >= retry_deadline or cancelled():
+                            raise
+                        sleep(0.5)
+                        try:
+                            current = hub.connection()
+                        except (OSError, ValueError):
+                            current = None
+                        if current is not None and current.identity[:2] == identity[:2]:
+                            capture = current
+                            try:
+                                configurations = forwardable_configurations(hub, current)
+                            except ValueError:
+                                pass
+                try:
+                    with closing(physical) as physical:
+                        captured = MeasuredUsbDevice(physical, superspeed)
+                        proof = bridge(
+                            guest, captured,
+                            lambda initial=capture: still_connected(hub, initial, guest),
+                            state,
+                        ) or proof
+                except (OSError, ValueError):
+                    if attempt or cancelled():
+                        raise
+                if cancelled() or guest.current_pid() != guest.pid:
+                    break
+                try:
+                    current = hub.connection()
+                except (OSError, ValueError):
+                    current = None
+                if (current is not None and current.identity[:2] == identity[:2]
+                        and current.address == capture.address):
+                    break
+                if attempt or (current is not None and current.identity[:2] != identity[:2]):
+                    break
+                attempt += 1
+                if state:
+                    state.report("attaching", "The USB device re-enumerated; reattaching.")
+                reappeared = wait_for_reappear(hub, identity)
+                if reappeared is None:
+                    break
+                capture, configurations = reappeared
+                superspeed = superspeed_for_session(hub)
     print("Windows USB driver restored.", flush=True)
     return proof
 

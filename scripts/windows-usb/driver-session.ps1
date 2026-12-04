@@ -209,12 +209,12 @@ function Wait-Signal($Pipe, $Owner, [char]$Expected, [string]$DeviceId = '', [lo
             $now = [ReimsUsb]::Arrival($DeviceId)
             if ($now -ne 0) {
                 if ($arrival -ne $now) {
-                    if ($switched -or $clock.Elapsed.TotalSeconds -gt 20) { return 'R' }
+                    if ($switched -or $clock.Elapsed.TotalSeconds -gt 60) { return 'R' }
                     $switched = $true
                     $arrival = $now
                 }
                 $lastPresent = $clock.Elapsed
-            } elseif (($clock.Elapsed - $lastPresent).TotalSeconds -ge 5) { return 'R' }
+            } elseif (($clock.Elapsed - $lastPresent).TotalSeconds -ge 30) { return 'R' }
         } elseif ($clock.Elapsed.TotalSeconds -ge 60) { Refuse 'The USB helper timed out during preparation.' }
     }
     if ($read.Result -eq 0 -or $Owner.HasExited -or $buffer[0] -eq [byte][char]'R') { return 'R' }

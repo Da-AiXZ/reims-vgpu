@@ -3,7 +3,9 @@
 from array import array
 from contextlib import contextmanager
 import hashlib
+import os
 from threading import Lock
+import time
 
 import usb.backend.libusb0
 import usb.core
@@ -12,6 +14,18 @@ import usb.util
 
 # User-mode library in libusb-win32-bin-1.4.0.2/bin/amd64.
 DLL_SHA256 = "0cd18719d5701e9cc642fc93a83f13830931d6f29f664fedbdf212bcb7c349bd"
+# Optional trace, enabled by setting REIMS_USB_DEBUG_LOG to a file path.
+DEBUG_LOG = os.environ.get("REIMS_USB_DEBUG_LOG")
+
+
+def debug_log(message):
+    if not DEBUG_LOG:
+        return
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as stream:
+            stream.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
 
 
 def backend_from(directory):
@@ -25,15 +39,35 @@ def backend_from(directory):
 
 
 def filtered_device(backend, info):
-    matches = []
+    expected = info.identity
+    candidates = []
     for raw in backend.enumerate_devices():
         descriptor = backend.get_device_descriptor(raw)
         identity = (descriptor.idVendor, descriptor.idProduct, descriptor.bcdDevice)
-        if identity == info.identity and descriptor.bNumConfigurations == info.count:
-            matches.append(raw)
-    if len(matches) != 1:
+        try:
+            device = usb.core.Device(raw, backend)
+            address = getattr(device, "address", None)
+            bus = getattr(device, "bus", None)
+        except Exception:
+            address = bus = None
+        debug_log(f"expected={expected} count={info.count} address={info.address}; "
+                  f"seen={identity} count={descriptor.bNumConfigurations} bus={bus} address={address}")
+        if identity[:2] != expected[:2]:
+            continue
+        candidates.append((raw, identity, descriptor.bNumConfigurations, address))
+    by_address = [item for item in candidates if item[3] == info.address]
+    exact = [item for item in candidates if item[1] == expected and item[2] == info.count]
+    if len(by_address) == 1:
+        chosen = by_address[0]
+    elif len(exact) == 1:
+        chosen = exact[0]
+    elif len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        debug_log(f"ambiguous; candidates={[(item[1], item[2], item[3]) for item in candidates]}")
         raise OSError("The filter did not expose a unique device matching the USB hub descriptor")
-    raw = matches[0]
+    debug_log(f"chosen={chosen[1]} count={chosen[2]} address={chosen[3]}")
+    raw = chosen[0]
     return raw, usb.core.Device(raw, backend)
 
 
