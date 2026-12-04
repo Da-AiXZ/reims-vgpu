@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Session')][string]$DriverDir,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidateRange(1, 2147483647)][int]$OwnerPid,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidatePattern('\A[a-f0-9]{32}\z', Options = 'CultureInvariant')][string]$Token,
+    [Parameter(ParameterSetName = 'Session')][switch]$ManagedSession,
     [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$Recover,
     [Parameter(Mandatory, ParameterSetName = 'ListDevices')][switch]$ListDevices
 )
@@ -27,6 +28,11 @@ $script:activeTimeoutSeconds = 180
 $script:driverSha256 = 'CDA0070FE4F7C5DE5D3BB06FA6D7E29E6F6740C0F2FA319FB5C1AF235D78D616'
 
 function Refuse([string]$Message) { throw [System.ApplicationException]::new($Message) }
+
+function Lock-DriverMutex([Threading.Mutex]$Mutex, [string]$BusyMessage) {
+    try { $acquired = $Mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { return }
+    if (-not $acquired) { Refuse $BusyMessage }
+}
 
 function Initialize-Native {
     if ('ReimsUsb' -as [type]) { return }
@@ -197,7 +203,7 @@ function Wait-Signal($Pipe, $Owner, [char]$Expected, [string]$DeviceId = '', [lo
     while (-not $read.Wait(250)) {
         if ($Owner.HasExited) { return 'R' }
         if ($DeviceId) {
-            if ($clock.Elapsed.TotalSeconds -ge $ActiveTimeoutSeconds) { return 'R' }
+            if ($ActiveTimeoutSeconds -ge 0 -and $clock.Elapsed.TotalSeconds -ge $ActiveTimeoutSeconds) { return 'R' }
             # Apple's requested mode switch re-enumerates once. Monitor subsequent arrivals,
             # including a rapid unplug/replug between two polls.
             $now = [ReimsUsb]::Arrival($DeviceId)
@@ -678,6 +684,8 @@ function Invoke-DriverSession {
     $pipe = $null
     $mutex = $null
     $locked = $false
+    $communityMutex = $null
+    $communityLocked = $false
     $trustedPeer = $false
     $recoveryPending = $false
     $journal = $null
@@ -705,8 +713,12 @@ function Invoke-DriverSession {
         $security.SetSecurityDescriptorSddlForm('D:P(A;;GA;;;BA)(A;;GA;;;SY)')
         $created = $false
         $mutex = [Threading.MutexAcl]::Create($false, 'Global\Reims.WindowsIpad.DriverSession', [ref]$created, $security)
-        try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
-        if (-not $locked) { Refuse 'Another Windows USB driver session is active.' }
+        Lock-DriverMutex $mutex 'Another Windows USB driver session is active.'
+        $locked = $true
+        # The community controller uses this same mutex to protect libusb0.
+        $communityMutex = [Threading.Mutex]::new($false, 'Global\ReimsGoIPhoneUsb')
+        Lock-DriverMutex $communityMutex 'A community USB passthrough session is active. Release it first.'
+        $communityLocked = $true
         Assert-NoOriginalRecovery
         $recoveryPending = $true
         $stale = Read-Journal
@@ -741,8 +753,10 @@ function Invoke-DriverSession {
                     if ((Wait-Signal $pipe $owner 'P') -eq 'P') {
                         Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
                         $arrival = Get-DeviceArrival $journal
-                        Send-Status $pipe 'switch' @{ timeout_seconds = $script:activeTimeoutSeconds }
-                        $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival
+                        # Managed sessions end on release, process exit or device loss.
+                        $activeTimeout = if ($ManagedSession) { -1 } else { $script:activeTimeoutSeconds }
+                        Send-Status $pipe 'switch' @{ timeout_seconds = $activeTimeout }
+                        $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival -ActiveTimeoutSeconds $activeTimeout
                     }
                 }
             }
@@ -762,6 +776,8 @@ function Invoke-DriverSession {
             if ($trustedPeer) { try { Send-Status $pipe 'error' @{ message = $message } } catch {} }
             else { [Console]::Error.WriteLine($message) }
         } finally {
+            if ($communityLocked) { $communityMutex.ReleaseMutex() }
+            if ($communityMutex) { $communityMutex.Dispose() }
             if ($locked) { $mutex.ReleaseMutex() }
             if ($mutex) { $mutex.Dispose() }
             if ($pipe) { $pipe.Dispose() }

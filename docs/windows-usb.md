@@ -48,6 +48,18 @@ recover an interrupted session, unplug the device and run
 `pwsh -File .\scripts\windows-usb\driver-session.ps1 -Recover` in an
 elevated PowerShell 7 window.
 
+## Use from a Windows plugin
+
+Use `--list-json` to read device keys and compatibility results. Run a
+selected device with `--session-dir` pointing to a per-session directory.
+The helper writes the current phase and descriptor-read result to
+`state.json`. Create `cancel.request` in that directory to release it
+through the Windows driver transaction.
+
+The driver transaction uses the same capture mutex as the community
+USB/IP controller. Release the active session and wait for its recovery
+before starting another one.
+
 ## Preview coverage
 
 The current forwarding layer handles control, bulk and interrupt transfers.

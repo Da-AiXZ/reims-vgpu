@@ -51,6 +51,9 @@ class ShellExecuteInfo(ct.Structure):
 
 
 def powershell():
+    bundled = Path(__file__).resolve().parent.parent / "deps" / "powershell" / "pwsh.exe"
+    if bundled.is_file():
+        return str(bundled)
     executable = shutil.which("pwsh.exe")
     if not executable:
         raise FileNotFoundError("PowerShell 7 (pwsh.exe) is required")
@@ -73,8 +76,20 @@ def list_devices():
     return devices
 
 
+class SessionCancelled(Exception):
+    """The UI requested release before the session finished."""
+
+
+def worker_arguments(directory, token, managed):
+    args = ["-NoProfile", "-NonInteractive", "-File", str(worker_script()),
+            "-DriverDir", str(directory), "-OwnerPid", str(os.getpid()), "-Token", token]
+    if managed:
+        args.append("-ManagedSession")
+    return args
+
+
 class Driver:
-    def __init__(self, directory):
+    def __init__(self, directory, *, managed=False):
         self.api = ct.WinDLL("kernel32", use_last_error=True)
         self.api.GetProcessId.argtypes = (wt.HANDLE,)
         self.api.GetProcessId.restype = wt.DWORD
@@ -97,8 +112,7 @@ class Driver:
         self.stream = None
         self.buffer = bytearray()
         pwsh = powershell()
-        args = ["-NoProfile", "-NonInteractive", "-File", str(worker_script()),
-                "-DriverDir", str(directory), "-OwnerPid", str(os.getpid()), "-Token", token]
+        args = worker_arguments(directory, token, managed)
         # The OS displays the UAC consent dialog. Only the driver supervisor is elevated.
         sei = ShellExecuteInfo(cbSize=ct.sizeof(ShellExecuteInfo), fMask=0x40 | 0x100,
                                lpVerb="runas", lpFile=pwsh, lpParameters=subprocess.list2cmdline(args), nShow=0)
@@ -130,9 +144,11 @@ class Driver:
             time.sleep(0.1)
         raise TimeoutError("timed out waiting for the driver worker")
 
-    def message(self, timeout=90):
+    def message(self, timeout=90, cancelled=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if cancelled and cancelled():
+                raise SessionCancelled
             end = self.buffer.find(b"\n")
             if end >= 0:
                 line = self.buffer[:end]
@@ -154,13 +170,13 @@ class Driver:
                 time.sleep(0.05)
         raise TimeoutError("the driver worker did not respond")
 
-    def expect(self, state, timeout=90):
-        message = self.message(timeout)
+    def expect(self, state, timeout=90, cancelled=None):
+        message = self.message(timeout, cancelled)
         if message["state"] != state:
             raise OSError(message.get("message") or "unexpected driver state: " + message["state"])
         return message
 
-    def release(self):
+    def release(self, report=None):
         # If a busy stage has just finished, drain that status as well.
         error = None
         if self.stream:
@@ -172,12 +188,18 @@ class Driver:
                 while True:
                     msg = self.message(105)
                     if msg["state"] == "unplug":
-                        print("Unplug the selected USB device and leave it disconnected until Windows restoration finishes.", flush=True)
+                        text = "Unplug the selected USB device and leave it disconnected until Windows restoration finishes."
+                        print(text, flush=True)
+                        if report:
+                            try:
+                                report("unplug", text)
+                            except OSError as exc:
+                                error = error or str(exc)
                     if msg["state"] == "restored":
                         break
                     if msg["state"] == "error":
                         error = msg.get("message", "driver worker failed")
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 error = error or str(exc)
             finally:
                 self.stream.close()
@@ -191,17 +213,21 @@ class Driver:
 
 
 @contextmanager
-def driver_session(directory, instance_id):
+def driver_session(directory, instance_id, *, managed=False, report=None):
     selection = instance_id.encode("ascii")
     if not selection or len(selection) > 255 or b"\n" in selection or b"\r" in selection:
         raise ValueError("invalid USB device instance selector")
-    driver = Driver(directory)
+    driver = Driver(directory, managed=managed)
     try:
         driver.connect()
         driver.stream.write(selection + b"\n")
         yield driver
     finally:
         try:
-            driver.release()
+            try:
+                if report:
+                    report("releasing", "Releasing the USB device and restoring its Windows driver.")
+            finally:
+                driver.release(report)
         finally:
             driver.api.CloseHandle(driver.process)

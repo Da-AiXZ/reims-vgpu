@@ -1,6 +1,7 @@
 """Cover device selection and admission without changing Windows USB state."""
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import struct
 import sys
@@ -57,6 +58,31 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(main(["--list"]), 0)
         self.assertIn(device_key(device), output.getvalue())
         self.assertNotIn("UNPUBLISHED_SERIAL", output.getvalue())
+
+    def test_json_candidates_preflight_and_hide_instance_data(self):
+        eligible = candidate("UNPUBLISHED_SERIAL", 0x12A8, 0x1000, 1)
+        eligible["name"] = "USB " + eligible["id"]
+        ineligible = candidate("OTHER_SERIAL", 0x12AB, 0x0711, 2)
+        first, second = Mock(), Mock()
+        first.connection.return_value = connection((0x05AC, 0x12A8, 0x1000), 1, 1)
+        first.configuration.return_value = configuration(1)
+        second.connection.return_value = connection((0x05AC, 0x12AB, 0x0711), 1, 1)
+        second.configuration.return_value = configuration(1, cls=8)
+        output = StringIO()
+        with patch("attach.list_devices", return_value=[eligible, ineligible]), \
+                patch("attach.Hub", side_effect=(first, second)), redirect_stdout(output):
+            self.assertEqual(main(["--list-json"]), 0)
+        data = output.getvalue()
+        rows = json.loads(data)
+        self.assertEqual(rows[0], {"key": device_key(eligible), "name": "USB composite device", "vid": "05AC", "pid": "12A8",
+                                   "port": 1, "eligible": True, "reason": ""})
+        self.assertFalse(rows[1]["eligible"])
+        self.assertIn("storage", rows[1]["reason"])
+        self.assertNotIn("UNPUBLISHED_SERIAL", data)
+        self.assertNotIn("OTHER_SERIAL", data)
+        self.assertNotIn("ROOT_HUB30", data)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
 
 
 class DescriptorTest(unittest.TestCase):

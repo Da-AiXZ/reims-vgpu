@@ -71,7 +71,7 @@ def check(qemu, firmware, relay, env, accelerator):
                     sleep(0.1)
                 selected = []
 
-                def accept_guest(guest, _directory, _device):
+                def accept_guest(guest, _directory, _device, _state):
                     selected.append(guest)
                     return True
 

@@ -17,6 +17,45 @@ function Expect-Failure([scriptblock]$Action, [string]$Pattern) {
     Assert ($message -like $Pattern) "Expected failure '$Pattern', got '$message'"
 }
 
+# Use a private named mutex to model the two helpers without touching libusb0.
+Add-Type -TypeDefinition @'
+using System.Threading;
+public static class ReimsUsbMutexFixture {
+    public static Thread Hold(Mutex mutex, ManualResetEvent ready, ManualResetEvent finish) {
+        var thread = new Thread(() => {
+            mutex.WaitOne();
+            ready.Set();
+            if (!finish.WaitOne(10000)) return;
+            mutex.ReleaseMutex();
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread;
+    }
+}
+'@
+$lockName = 'Local\ReimsUsbFixture-' + [guid]::NewGuid().ToString('N')
+$peerLock = [Threading.Mutex]::new($false, $lockName)
+$ourLock = [Threading.Mutex]::new($false, $lockName)
+$lockReady = [Threading.ManualResetEvent]::new($false)
+$lockFinish = [Threading.ManualResetEvent]::new($false)
+$lockThread = [ReimsUsbMutexFixture]::Hold($peerLock, $lockReady, $lockFinish)
+try {
+    Assert ($lockReady.WaitOne(2000)) 'peer lock setup did not finish'
+    Expect-Failure { Lock-DriverMutex $ourLock 'The shared USB driver lock is busy.' } '*shared USB driver lock is busy*'
+    [void]$lockFinish.Set()
+    Assert ($lockThread.Join(2000)) 'peer did not release the named lock'
+    Lock-DriverMutex $ourLock 'The shared USB driver lock is busy.'
+    $ourLock.ReleaseMutex()
+} finally {
+    [void]$lockFinish.Set()
+    [void]$lockThread.Join(2000)
+    $lockFinish.Dispose()
+    $lockReady.Dispose()
+    $ourLock.Dispose()
+    $peerLock.Dispose()
+}
+
 $originals = [ordered]@{
     UpperFilters = @{ Kind = 'MultiString'; Value = @('existing-upper') }
     LowerFilters = @{ Kind = 'MultiString'; Value = @('first', 'AppleLowerFilter', 'last') }

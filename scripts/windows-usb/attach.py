@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -14,10 +15,49 @@ import sys
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from driver_pipe import driver_session, list_devices, peer_is_qemu
-from usb_device import UsbDevice, backend_from
+from driver_pipe import SessionCancelled, driver_session, list_devices, peer_is_qemu
 from usb_hub import Hub, forwardable_configurations
 import usb_redir
+
+
+class SessionState:
+    def __init__(self, directory):
+        self.directory = directory
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.record = {"phase": "starting", "message": "", "pid": os.getpid(), "descriptor_read": False}
+
+    def cancelled(self):
+        return (self.directory / "cancel.request").exists()
+
+    def check_cancelled(self):
+        if self.cancelled():
+            raise SessionCancelled
+
+    def report(self, phase, message):
+        self.record.update(phase=phase, message=message)
+        self.save()
+
+    def descriptor_read(self):
+        if not self.record["descriptor_read"]:
+            self.record["descriptor_read"] = True
+            self.save()
+
+    def save(self):
+        temporary = self.directory / f".state-{token_hex(8)}.tmp"
+        try:
+            with temporary.open("x", encoding="utf-8") as stream:
+                json.dump(self.record, stream, ensure_ascii=False)
+                stream.write("\n")
+            for attempt in range(5):
+                try:
+                    temporary.replace(self.directory / "state.json")
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    sleep(0.02)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 class Monitor:
@@ -79,19 +119,22 @@ class Guest:
                 process.stdin.close()
 
 
-class MeasuredUsbDevice(UsbDevice):
-    def __init__(self, backend, info, configurations, superspeed):
-        super().__init__(backend, info, configurations)
-        self.speed = 3 if superspeed else self.speed
+class MeasuredUsbDevice:
+    def __init__(self, device, superspeed):
+        self.device = device
+        self.speed = 3 if superspeed else device.speed
         self.descriptor_read = False
         self.mode_request_seen = False
+
+    def __getattr__(self, name):
+        return getattr(self.device, name)
 
     def control(self, setup, data):
         kind, request, value, index, _ = setup
         if self.identity[0] == 0x05AC and (kind, request) == (0xC0, 0x52) and not self.mode_request_seen:
             self.mode_request_seen = True
             print(f"The guest requested Apple USB mode {index}.", flush=True)
-        reply = super().control(setup, data)
+        reply = self.device.control(setup, data)
         if (kind, request, value) == (0x80, 6, 0x0100) and len(reply) >= 18:
             if struct.unpack_from("<HHH", reply, 8) == self.identity and not self.descriptor_read:
                 self.descriptor_read = True
@@ -116,8 +159,36 @@ def print_devices(devices):
         print("No USB composite devices are available to select.")
     for device in devices:
         vendor, product, _ = hardware_identity(device)
-        name = "".join(char for char in device["name"] if char.isprintable())[:80]
+        name = device_name(device)
         print(f'{device_key(device)}  {vendor:04x}:{product:04x}  {name} (USB port {device["hub_port"]})')
+
+
+def device_name(device):
+    name = "".join(char for char in device["name"] if char.isprintable()).strip()
+    instance = device["id"].rsplit("\\", 1)[-1]
+    if not name or "usb\\vid_" in name.lower() or (instance and instance.lower() in name.lower()):
+        return "USB composite device"
+    return name[:80]
+
+
+def device_records(devices):
+    result = []
+    for device in devices:
+        identity = hardware_identity(device)
+        vendor, product, _ = identity
+        reason = ""
+        try:
+            with closing(Hub(device["hub_instance"], device["hub_port"])) as hub:
+                read_configuration(hub, identity)
+        except ValueError as exc:
+            # read_configuration and the USB descriptor parser use fixed diagnostics.
+            reason = str(exc) or "The USB device cannot be attached in its current configuration."
+        except OSError:
+            reason = "Windows could not read the USB device descriptors."
+        result.append({"key": device_key(device), "name": device_name(device),
+                       "vid": f"{vendor:04X}", "pid": f"{product:04X}",
+                       "port": device["hub_port"], "eligible": not reason, "reason": reason})
+    return result
 
 
 def choose_device(devices, selector):
@@ -212,7 +283,10 @@ def remove_guest_device(guest, device_id, chardev):
             qmp.call("chardev-remove", id=chardev)
 
 
-def bridge(guest, device, present):
+def bridge(guest, device, present, state=None):
+    if state:
+        state.check_cancelled()
+        state.report("attaching", "Attaching the USB device to the virtual machine.")
     suffix = token_hex(6)
     device_id, chardev = f"usb-{suffix}", f"usb-char-{suffix}"
     done, errors = Event(), Queue()
@@ -238,11 +312,17 @@ def bridge(guest, device, present):
                 qmp.call("device_add", driver="usb-redir", id=device_id, chardev=chardev, bus="xhci.0")
                 deadline = monotonic() + 12
                 while monotonic() < deadline and exporter.is_alive():
+                    if state:
+                        state.check_cancelled()
                     if qmp.call("qom-get", path=f"/machine/peripheral/{device_id}", property="attached") is True:
                         print("The device attached to the guest USB bus.", flush=True)
+                        if state:
+                            state.report("attached", "The USB device is attached to the virtual machine.")
                         break
                     sleep(0.15)
                 else:
+                    if state:
+                        state.check_cancelled()
                     try:
                         raise errors.get_nowait()
                     except Empty:
@@ -250,9 +330,19 @@ def bridge(guest, device, present):
                         if not device.descriptor_read:
                             raise TimeoutError("The USB device did not attach to the guest USB bus") from None
 
-            deadline = monotonic() + 65
-            while monotonic() < deadline and exporter.is_alive():
+            deadline = None if state else monotonic() + 65
+            while exporter.is_alive() and (deadline is None or monotonic() < deadline):
+                if state:
+                    state.check_cancelled()
+                    if device.descriptor_read:
+                        state.descriptor_read()
                 sleep(0.25)
+            if state:
+                state.check_cancelled()
+                try:
+                    raise errors.get_nowait()
+                except Empty:
+                    pass
             return device.descriptor_read
         finally:
             try:
@@ -260,9 +350,21 @@ def bridge(guest, device, present):
             finally:
                 done.set()
                 exporter.join()
+                if state and device.descriptor_read:
+                    state.descriptor_read()
 
 
-def run(guest, directory, device):
+def run(guest, directory, device, state=None):
+    try:
+        from usb_device import UsbDevice, backend_from
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".", 1)[0] == "usb":
+            raise RuntimeError("PyUSB 1.3.1 is required to attach USB devices.") from exc
+        raise
+
+    def cancelled():
+        return state is not None and (state.cancelled() or guest.current_pid() != guest.pid)
+
     with guest.monitor() as qmp:
         models = qmp.call("device-list-properties", typename="usb-redir")
         if not any(item["name"] == "chardev" for item in models):
@@ -272,50 +374,78 @@ def run(guest, directory, device):
     identity = hardware_identity(device)
     with closing(Hub(device["hub_instance"], device["hub_port"])) as hub:
         read_configuration(hub, identity)
-        with driver_session(directory, device["id"]) as driver:
-            selected = driver.expect("selected")
+        if cancelled():
+            raise SessionCancelled
+        with driver_session(directory, device["id"], managed=state is not None,
+                            report=state.report if state else None) as driver:
+            selected = driver.expect("selected", cancelled=cancelled)
             if not confirm_selection(device, selected):
                 raise RuntimeError("The USB device changed before capture")
             read_configuration(hub, identity)
             driver.stream.write(b"B")
-            driver.expect("replug")
-            print("Unplug the selected USB device, then reconnect it to the same port.", flush=True)
-            driver.expect("probe", timeout=105)
+            driver.expect("replug", cancelled=cancelled)
+            text = "Unplug the selected USB device, then reconnect it to the same port."
+            print(text, flush=True)
+            if state:
+                state.report("replug", text)
+            driver.expect("probe", timeout=105, cancelled=cancelled)
             capture, configurations = read_configuration(hub, identity)
             driver.stream.write(b"P")
-            driver.expect("switch")
-            with closing(MeasuredUsbDevice(backend, capture, configurations, superspeed_for_session(hub))) as captured:
-                proof = bridge(guest, captured, lambda: still_connected(hub, capture, guest))
+            driver.expect("switch", cancelled=cancelled)
+            superspeed = superspeed_for_session(hub)
+            with closing(UsbDevice(backend, capture, configurations)) as physical:
+                captured = MeasuredUsbDevice(physical, superspeed)
+                proof = bridge(guest, captured, lambda: still_connected(hub, capture, guest), state)
     print("Windows USB driver restored.", flush=True)
     return proof
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="List USB device candidates without capturing them")
+    listing = parser.add_mutually_exclusive_group()
+    listing.add_argument("--list", action="store_true", help="List USB device candidates without capturing them")
+    listing.add_argument("--list-json", action="store_true", help="Return USB candidates and eligibility as JSON")
     parser.add_argument("--device", help="Device key shown by --list")
     parser.add_argument("--vm-dir", type=Path, help="Directory containing qemu.pid")
     parser.add_argument("--qmp", type=Path, help="QMP socket path, if outside the VM directory")
     parser.add_argument("--relay", type=Path, default=Path(__file__).with_name("qmp-relay.exe"))
     parser.add_argument("--driver-dir", type=Path, help="Verified libusb-win32 bin/amd64 directory")
+    parser.add_argument("--session-dir", type=Path, help="Directory for managed session status and cancellation")
     args = parser.parse_args(argv)
-    if not args.list and (args.vm_dir is None or args.driver_dir is None):
+    if (args.list or args.list_json) and args.session_dir:
+        parser.error("--session-dir can only be used when connecting a device")
+    if not (args.list or args.list_json) and (args.vm_dir is None or args.driver_dir is None):
         parser.error("--vm-dir and --driver-dir are required when connecting a device")
+    state = None
     try:
+        if args.session_dir:
+            state = SessionState(args.session_dir)
+            state.report("starting", "Preparing the USB device.")
+            state.check_cancelled()
         devices = list_devices()
         if args.list:
             print_devices(devices)
+            return 0
+        if args.list_json:
+            print(json.dumps(device_records(devices)))
             return 0
         device = choose_device(devices, args.device)
         directory = args.vm_dir.resolve(strict=True)
         # Windows AF_UNIX sockets are reparse points that pathlib cannot resolve.
         qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").absolute()
         guest = Guest(directory, qmp_path, args.relay.resolve(strict=True))
-        proof = run(guest, args.driver_dir.resolve(strict=True), device)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        proof = run(guest, args.driver_dir.resolve(strict=True), device, state)
+        if not proof:
+            raise RuntimeError("The guest did not read the USB device descriptor before the session ended.")
+        if state:
+            state.descriptor_read()
+            state.report("released", "Windows USB driver restored.")
+    except SessionCancelled:
+        state.report("released", "USB session cancelled.")
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if state:
+            state.report("error", str(exc))
         sys.exit(f"Windows USB session: {exc}")
-    if not proof:
-        sys.exit("The guest did not read the USB device descriptor before the session ended.")
     return 0
 
 

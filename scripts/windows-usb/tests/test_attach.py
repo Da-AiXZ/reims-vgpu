@@ -1,13 +1,18 @@
 """Check how short physical USB sessions report the enumeration result."""
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+import json
+import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from attach import bridge
+from attach import SessionState, bridge, main
+from driver_pipe import Driver, SessionCancelled, driver_session, powershell, worker_arguments
 
 
 class ImmediateExporter:
@@ -46,6 +51,114 @@ class ShortSessionTest(unittest.TestCase):
     def test_no_read_or_attachment_reports_timeout(self):
         with self.assertRaises(TimeoutError):
             self.bridge_with_short_session(read_descriptor=False)
+
+
+class RunningExporter(ImmediateExporter):
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.state = SessionState(self.folder)
+
+    def read_state(self):
+        return json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+
+    def test_state_updates_are_atomic_and_descriptor_read_is_sticky(self):
+        self.state.report("starting", "Preparing")
+        replace = Path.replace
+        snapshots = []
+
+        def flaky_replace(temp, destination):
+            snapshots.append(self.read_state())
+            if len(snapshots) == 1:
+                raise PermissionError("fixture reader holds the status file")
+            return replace(temp, destination)
+
+        with patch.object(Path, "replace", flaky_replace):
+            self.state.report("attaching", "Attaching")
+        self.assertEqual([row["phase"] for row in snapshots], ["starting", "starting"])
+        self.state.descriptor_read()
+        self.state.report("released", "Released")
+        self.assertEqual(self.read_state(), {"phase": "released", "message": "Released", "pid": os.getpid(),
+                                            "descriptor_read": True})
+        self.assertEqual(sorted(x.name for x in self.folder.iterdir()), ["state.json"])
+
+    def test_managed_bridge_outlives_cli_deadline_until_cancelled(self):
+        device = SimpleNamespace(descriptor_read=True)
+        guest = SimpleNamespace(monitor=lambda: nullcontext(Mock()))
+        times = [0]
+
+        def clock_sleep(_seconds):
+            times[0] += 1000
+            if times[0] == 2000:
+                (self.folder / "cancel.request").touch()
+
+        with patch("attach.Thread", RunningExporter), patch("attach.monotonic", lambda: times[0]), \
+                patch("attach.sleep", clock_sleep), patch("attach.remove_guest_device") as cleanup, \
+                self.assertRaises(SessionCancelled), redirect_stdout(StringIO()):
+            bridge(guest, device, lambda: True, self.state)
+        self.assertEqual(times[0], 2000)
+        self.assertTrue(self.read_state()["descriptor_read"])
+        cleanup.assert_called_once()
+
+    def test_cancel_during_replug_sends_release_and_reports_unplug(self):
+        driver = Driver.__new__(Driver)
+        driver.stream, driver.api, driver.process = Mock(), Mock(), 123
+        driver.connect = Mock()
+        driver.api.WaitForSingleObject.return_value = 0
+        driver.buffer = bytearray(b'{"state":"unplug"}\n{"state":"restored"}\n')
+        self.state.report("replug", "Reconnect")
+        (self.folder / "cancel.request").touch()
+        with patch("driver_pipe.Driver", return_value=driver) as create, self.assertRaises(SessionCancelled), \
+                redirect_stdout(StringIO()):
+            with driver_session(self.folder, "VALID-ASCII-SELECTOR", managed=True, report=self.state.report) as active:
+                active.expect("probe", cancelled=self.state.cancelled)
+        self.assertEqual([call.args for call in driver.stream.write.call_args_list], [(b"VALID-ASCII-SELECTOR\n",), (b"R",)])
+        self.assertEqual(self.read_state()["phase"], "unplug")
+        create.assert_called_once_with(self.folder, managed=True)
+        driver.api.CloseHandle.assert_called_once_with(driver.process)
+
+    def test_managed_worker_flag_is_opt_in(self):
+        self.assertIn("-ManagedSession", worker_arguments(self.folder, "token", True))
+        self.assertNotIn("-ManagedSession", worker_arguments(self.folder, "token", False))
+
+    def test_bundled_powershell_does_not_depend_on_path(self):
+        helper = self.folder / "helper" / "driver_pipe.py"
+        bundled = self.folder / "deps" / "powershell" / "pwsh.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.touch()
+        with patch("driver_pipe.__file__", str(helper)), patch("driver_pipe.shutil.which") as search:
+            self.assertEqual(powershell(), str(bundled))
+            search.assert_not_called()
+
+    def test_release_preserves_a_pending_recovery_error(self):
+        driver = Driver.__new__(Driver)
+        driver.stream, driver.api, driver.process = Mock(), Mock(), 123
+        driver.api.WaitForSingleObject.return_value = 0
+        driver.message = Mock(side_effect=[{"state": "unplug"}, {"state": "error", "message": "Recovery is pending."},
+                                           OSError("driver worker closed its connection")])
+        with self.assertRaisesRegex(OSError, "Recovery is pending"), redirect_stdout(StringIO()):
+            driver.release(self.state.report)
+        self.assertEqual(self.read_state()["phase"], "unplug")
+        driver.stream.write.assert_called_once_with(b"R")
+        driver.stream.close.assert_called_once()
+
+    def test_pre_cancelled_session_releases_without_enumeration_or_capture(self):
+        (self.folder / "cancel.request").touch()
+        with patch("attach.list_devices") as listing:
+            self.assertEqual(main(["--vm-dir", str(self.folder), "--driver-dir", str(self.folder),
+                                   "--session-dir", str(self.folder)]), 0)
+        self.assertEqual(self.read_state()["phase"], "released")
+        self.assertFalse(self.read_state()["descriptor_read"])
+        listing.assert_not_called()
 
 
 if __name__ == "__main__":
