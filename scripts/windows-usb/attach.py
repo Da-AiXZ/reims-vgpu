@@ -250,6 +250,83 @@ def wait_for_reappear(hub, identity, timeout=20):
     return None
 
 
+def current_connection(hub):
+    try:
+        return hub.connection()
+    except (OSError, ValueError):
+        return None
+
+
+def open_captured(open_device, hub, identity, capture, configurations, window, cancelled):
+    """Open the filtered device, retrying for `window` seconds while it settles at a new address."""
+    deadline = monotonic() + window
+    while True:
+        try:
+            return open_device(capture, configurations), capture, configurations
+        except OSError:
+            if monotonic() >= deadline or cancelled():
+                raise
+        sleep(0.5)
+        current = current_connection(hub)
+        if current is not None and current.identity[:2] == identity[:2]:
+            try:
+                configurations = forwardable_configurations(hub, current)
+                capture = current
+            except ValueError:
+                pass
+
+
+def re_enumerated(hub, identity, capture):
+    """Whether the device left its address: gone from the port, or back at another address."""
+    current = current_connection(hub)
+    if current is None:
+        return True
+    return current.identity[:2] == identity[:2] and current.address != capture.address
+
+
+def forward(guest, hub, identity, capture, configurations, open_device, state, cancelled):
+    """Forward the captured device; after an Apple mode change re-enumerates it, reattach it once.
+
+    An error ends the session unless the device re-enumerated, which is what an Apple mode change
+    does to the first attachment.
+    """
+    proof = False
+    reattached = False
+    superspeed = superspeed_for_session(hub)
+    while True:
+        if cancelled():
+            raise SessionCancelled
+        physical, capture, configurations = open_captured(
+            open_device, hub, identity, capture, configurations, 15 if reattached else 0, cancelled)
+        failure = None
+        try:
+            with closing(physical):
+                captured = MeasuredUsbDevice(physical, superspeed)
+                proof = bridge(
+                    guest, captured,
+                    lambda initial=capture: still_connected(hub, initial, guest),
+                    state,
+                ) or proof
+        except (OSError, ValueError) as exc:
+            if reattached or cancelled():
+                raise
+            failure = exc
+        if reattached or cancelled() or not re_enumerated(hub, identity, capture):
+            if failure is not None:
+                raise failure
+            return proof
+        reattached = True
+        if state:
+            state.report("attaching", "The USB device re-enumerated; reattaching.")
+        reappeared = wait_for_reappear(hub, identity)
+        if reappeared is None:
+            if failure is not None:
+                raise failure
+            return proof
+        capture, configurations = reappeared
+        superspeed = superspeed_for_session(hub)
+
+
 def export_device(listener, guest, device, done, present):
     listener.settimeout(0.25)
     deadline = monotonic() + 25
@@ -408,61 +485,10 @@ def run(guest, directory, device, state=None):
             capture, configurations = read_configuration(hub, identity)
             driver.stream.write(b"P")
             driver.expect("switch", cancelled=cancelled)
-            superspeed = superspeed_for_session(hub)
-            proof = False
-            attempt = 0
-            while True:
-                if cancelled():
-                    raise SessionCancelled
-                physical = None
-                retry_deadline = monotonic() + (15 if attempt else 0)
-                while physical is None:
-                    try:
-                        physical = UsbDevice(backend, capture, configurations)
-                    except OSError:
-                        if monotonic() >= retry_deadline or cancelled():
-                            raise
-                        sleep(0.5)
-                        try:
-                            current = hub.connection()
-                        except (OSError, ValueError):
-                            current = None
-                        if current is not None and current.identity[:2] == identity[:2]:
-                            capture = current
-                            try:
-                                configurations = forwardable_configurations(hub, current)
-                            except ValueError:
-                                pass
-                try:
-                    with closing(physical) as physical:
-                        captured = MeasuredUsbDevice(physical, superspeed)
-                        proof = bridge(
-                            guest, captured,
-                            lambda initial=capture: still_connected(hub, initial, guest),
-                            state,
-                        ) or proof
-                except (OSError, ValueError):
-                    if attempt or cancelled():
-                        raise
-                if cancelled() or guest.current_pid() != guest.pid:
-                    break
-                try:
-                    current = hub.connection()
-                except (OSError, ValueError):
-                    current = None
-                if (current is not None and current.identity[:2] == identity[:2]
-                        and current.address == capture.address):
-                    break
-                if attempt or (current is not None and current.identity[:2] != identity[:2]):
-                    break
-                attempt += 1
-                if state:
-                    state.report("attaching", "The USB device re-enumerated; reattaching.")
-                reappeared = wait_for_reappear(hub, identity)
-                if reappeared is None:
-                    break
-                capture, configurations = reappeared
-                superspeed = superspeed_for_session(hub)
+            proof = forward(
+                guest, hub, identity, capture, configurations,
+                lambda info, forwarded: UsbDevice(backend, info, forwarded), state, cancelled,
+            )
     print("Windows USB driver restored.", flush=True)
     return proof
 

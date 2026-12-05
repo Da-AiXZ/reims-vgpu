@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from attach import SessionState, bridge, main
+from attach import SessionState, bridge, forward, main
 from driver_pipe import Driver, SessionCancelled, driver_session, powershell, worker_arguments
+from usb_hub import Connection
 
 
 class ImmediateExporter:
@@ -159,6 +160,70 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.read_state()["phase"], "released")
         self.assertFalse(self.read_state()["descriptor_read"])
         listing.assert_not_called()
+
+
+
+def hub_at(*addresses):
+    """A hub reporting the captured model at each address in turn; None for an empty port."""
+    descriptor = bytearray(18)
+    descriptor[8:14] = bytes.fromhex("ac05ab121107")
+    descriptor[17] = 5
+    hub = Mock()
+    hub.connection.side_effect = [None if address is None else Connection(bytes(descriptor), 1, 3, address)
+                                  for address in addresses]
+    return hub
+
+
+class ReattachTest(unittest.TestCase):
+    """Forwarding after an Apple mode change: one reattachment, and no error lost."""
+    identity = (0x05AC, 0x12AB, 0x0711)
+
+    def forward(self, hub, bridges, reappears=True):
+        capture = SimpleNamespace(identity=self.identity, address=4)
+        later = SimpleNamespace(identity=self.identity, address=9)
+        opened = []
+        guest = SimpleNamespace(pid=1, current_pid=lambda: 1)
+        state = Mock()
+
+        def open_device(info, _configurations):
+            opened.append(info.address)
+            return Mock()
+
+        with patch("attach.bridge", side_effect=bridges),                 patch("attach.superspeed_for_session", return_value=False),                 patch("attach.MeasuredUsbDevice"),                 patch("attach.wait_for_reappear", return_value=(later, {1}) if reappears else None) as wait:
+            try:
+                return forward(guest, hub, self.identity, capture, {1}, open_device, state, lambda: False)
+            finally:
+                self.opened, self.waited, self.reported = opened, wait.call_count, state.report.call_args_list
+
+    def test_a_session_ending_at_the_same_address_ends_the_forwarding(self):
+        self.assertTrue(self.forward(hub_at(4), [True]))
+        self.assertEqual((self.opened, self.waited), ([4], 0))
+
+    def test_an_error_without_re_enumeration_is_reported(self):
+        with self.assertRaisesRegex(OSError, "transfer failed"):
+            self.forward(hub_at(4), [OSError("transfer failed")])
+        self.assertEqual((self.opened, self.waited), ([4], 0))
+
+    def test_a_mode_change_reattaches_once_at_the_new_address(self):
+        self.assertTrue(self.forward(hub_at(9, 12), [OSError("device went away"), True]))
+        self.assertEqual((self.opened, self.waited), ([4, 9], 1))
+        self.assertEqual(self.reported[0].args[0], "attaching")
+
+    def test_the_descriptor_read_before_the_mode_change_still_counts(self):
+        self.assertTrue(self.forward(hub_at(None), [True, False]))
+        self.assertEqual(self.opened, [4, 9])
+
+    def test_an_error_after_reattaching_is_reported(self):
+        with self.assertRaisesRegex(OSError, "second"):
+            self.forward(hub_at(9), [OSError("first"), OSError("second")])
+
+    def test_an_error_is_reported_when_the_device_does_not_return(self):
+        with self.assertRaisesRegex(OSError, "first"):
+            self.forward(hub_at(None), [OSError("first")], reappears=False)
+        self.assertEqual((self.opened, self.waited), ([4], 1))
+
+    def test_a_clean_end_without_the_device_returning_keeps_the_proof(self):
+        self.assertTrue(self.forward(hub_at(None), [True], reappears=False))
 
 
 if __name__ == "__main__":

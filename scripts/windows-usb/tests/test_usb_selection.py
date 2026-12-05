@@ -119,6 +119,39 @@ class DescriptorTest(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "unique"):
             filtered_device(backend, connection(identity, 5, 5))
 
+    def filtered(self, info, devices):
+        """`devices`: (identity, configuration count, filter address) for each exposed device."""
+        backend = Mock()
+        backend.enumerate_devices.return_value = list(range(len(devices)))
+        backend.get_device_descriptor.side_effect = lambda raw: SimpleNamespace(
+            idVendor=devices[raw][0][0], idProduct=devices[raw][0][1], bcdDevice=devices[raw][0][2],
+            bNumConfigurations=devices[raw][1],
+        )
+        with patch("usb_device.usb.core.Device",
+                   side_effect=lambda raw, _backend: SimpleNamespace(raw=raw, address=devices[raw][2], bus=1)):
+            return filtered_device(backend, info)[0]
+
+    def test_apple_mode_change_picks_the_instance_at_the_hub_address(self):
+        old, new = (0x05AC, 0x12AB, 0x0711), (0x05AC, 0x12AB, 0x0712)
+        info = Connection(connection(new, 1, 5).descriptor, 1, 3, 9)
+        self.assertEqual(self.filtered(info, [(old, 4, 7), (new, 5, 9)]), 1)
+        self.assertEqual(self.filtered(info, [(new, 5, 9), (old, 4, 7)]), 0)
+
+    def test_apple_mode_change_accepts_the_only_instance_of_its_model(self):
+        info = connection((0x05AC, 0x12AB, 0x0712), 1, 5)
+        self.assertEqual(self.filtered(info, [((0x05AC, 0x12AB, 0x0711), 4, None)]), 0)
+        with self.assertRaisesRegex(OSError, "unique"):
+            self.filtered(info, [((0x05AC, 0x12AB, 0x0711), 4, None), ((0x05AC, 0x12AB, 0x0711), 4, None)])
+
+    def test_other_vendors_need_an_exact_unique_match(self):
+        expected = (0x1234, 0x5678, 0x0100)
+        info = Connection(connection(expected, 1, 2).descriptor, 1, 3, 9)
+        self.assertEqual(self.filtered(info, [((0x1234, 0x5679, 0x0100), 2, 9), (expected, 2, 4)]), 1)
+        for exposed in ([((0x1234, 0x5678, 0x0200), 2, 9)], [(expected, 3, 9)],
+                        [(expected, 2, 9), (expected, 2, 4)]):
+            with self.subTest(exposed=exposed), self.assertRaisesRegex(OSError, "unique"):
+                self.filtered(info, exposed)
+
 
 if __name__ == "__main__":
     unittest.main()

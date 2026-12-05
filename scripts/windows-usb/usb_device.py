@@ -38,12 +38,25 @@ def backend_from(directory):
     return backend
 
 
+APPLE_VENDOR = 0x05AC
+
+
 def filtered_device(backend, info):
+    """The device libusb0's filter exposes for `info`, the hub's view of the captured port.
+
+    A device must match the hub's descriptor exactly, except an Apple device: its mode change
+    re-enumerates it with another revision or configuration count, and the filter can briefly
+    expose the old and new instances. Among Apple devices of the same vendor and product, the
+    hub's address picks one, then an exact match, then the only candidate.
+    """
     expected = info.identity
+    lenient = expected[0] == APPLE_VENDOR
     candidates = []
     for raw in backend.enumerate_devices():
         descriptor = backend.get_device_descriptor(raw)
         identity = (descriptor.idVendor, descriptor.idProduct, descriptor.bcdDevice)
+        if identity[:2] != expected[:2]:
+            continue
         try:
             device = usb.core.Device(raw, backend)
             address = getattr(device, "address", None)
@@ -52,16 +65,14 @@ def filtered_device(backend, info):
             address = bus = None
         debug_log(f"expected={expected} count={info.count} address={info.address}; "
                   f"seen={identity} count={descriptor.bNumConfigurations} bus={bus} address={address}")
-        if identity[:2] != expected[:2]:
-            continue
         candidates.append((raw, identity, descriptor.bNumConfigurations, address))
-    by_address = [item for item in candidates if item[3] == info.address]
     exact = [item for item in candidates if item[1] == expected and item[2] == info.count]
-    if len(by_address) == 1:
+    by_address = [item for item in candidates if item[3] is not None and item[3] == info.address]
+    if lenient and len(by_address) == 1:
         chosen = by_address[0]
     elif len(exact) == 1:
         chosen = exact[0]
-    elif len(candidates) == 1:
+    elif lenient and len(candidates) == 1:
         chosen = candidates[0]
     else:
         debug_log(f"ambiguous; candidates={[(item[1], item[2], item[3]) for item in candidates]}")

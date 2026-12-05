@@ -64,8 +64,20 @@ before starting another one.
 
 The current forwarding layer handles control, bulk and interrupt transfers.
 USB hubs, storage and boot keyboards or mice require a separate host handoff
-before capture. Isochronous transfers, bulk streams and automatic
-reattachment after a USB address change remain out of scope for this helper.
+before capture. Isochronous transfers and bulk streams remain out of scope
+for this helper.
+
+When the guest switches an Apple device's USB mode, the device re-enumerates
+at a new address. The helper then waits up to 20 seconds for it to return to
+the same port and attaches it to the guest once more, retrying the filtered
+device's opening for 15 seconds while libusb0 still exposes the old and new
+instances. For an Apple device, the hub's address picks between them; every
+other device must match the hub's descriptor exactly. A second address change,
+or an error while the device stays at its address, ends the session. While
+the device is away, the elevated driver session holds the temporary filter
+for 30 seconds, and accepts a re-enumeration in the first 60. Set
+`REIMS_USB_DEBUG_LOG` to a file path to log how each filtered device was
+matched.
 
 The Air M3 was the physical sample in the [initial enumeration test](https://github.com/reims-go/reims-vgpu/pull/6).
 Tests also exercise selection of other devices, non-default configuration
